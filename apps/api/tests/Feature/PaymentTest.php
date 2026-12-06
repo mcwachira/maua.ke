@@ -2,19 +2,21 @@
 
 namespace Tests\Feature;
 
-
 use App\Enums\PaymentMethod;
 use App\Enums\PaymentProvider;
 use App\Enums\PaymentStatus;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\PaymentAttempt;
+use Illuminate\Database\QueryException;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Tests\TestCase;
 
 class PaymentTest extends TestCase
 {
-        /*
+    /*
     * RefreshDatabase gives every test a clean database.
     *
     * Laravel runs the migrations for the test database and
@@ -23,6 +25,7 @@ class PaymentTest extends TestCase
     */
 
     use RefreshDatabase;
+
     public function test_payment_belongs_to_order(): void
     {
 
@@ -56,41 +59,60 @@ class PaymentTest extends TestCase
         );
     }
 
-public function test_order_has_one_payment(): void
-{
+    public function test_order_has_one_payment(): void
+    {
 
-    /*
-     * Create the Order First
-     */
-    $order = Order::factory()->create();
+        /*
+         * Create the Order First
+         */
+        $order = Order::factory()->create();
 
-    /*
-     * Create one payment belonging to the order.
-     */
+        /*
+         * Create one payment belonging to the order.
+         */
 
-    $payment = Payment::factory()->create([
-        'order_id' => $order->id,
-    ]);
+        $payment = Payment::factory()->create([
+            'order_id' => $order->id,
+        ]);
 
-    /*
-        * fresh() reloads the order from the database.
-        *
-        * payment is the hasOne() relationship defined on Order.
-        *
-        * We are testing the reverse side of the relationship:
-        *
-        * Order → Payment
-        */
+        /*
+            * fresh() reloads the order from the database.
+            *
+            * payment is the hasOne() relationship defined on Order.
+            *
+            * We are testing the reverse side of the relationship:
+            *
+            * Order → Payment
+            */
 
-    $this->assertTrue(
-        $order->fresh()->payment->is($payment)
-    );
-}
+        $this->assertTrue(
+            $order->fresh()->payment->is($payment)
+        );
+    }
+
+    public function test_order_cannot_have_multiple_payments(): void
+    {
+        $order = Order::factory()->create();
+
+        Payment::factory()->create([
+            'order_id' => $order->id,
+            'reference' => 'PAY-FIRST-001',
+            'amount_minor' => $order->total_minor,
+        ]);
+
+        $this->expectException(
+            UniqueConstraintViolationException::class
+        );
+
+        Payment::factory()->create([
+            'order_id' => $order->id,
+            'reference' => 'PAY-SECOND-001',
+            'amount_minor' => $order->total_minor,
+        ]);
+    }
 
     public function test_payment_stores_amount_as_integer_minor_units(): void
     {
-
-
 
         /*
          * Money is stored as an integer in minor units.
@@ -191,7 +213,7 @@ public function test_order_has_one_payment(): void
                * into the PaymentProvider enum.
          */
         $payment = Payment::factory()->create([
-            'provider'=>PaymentProvider::Mpesa,
+            'provider' => PaymentProvider::Mpesa,
         ]);
 
         /*
@@ -234,12 +256,12 @@ public function test_order_has_one_payment(): void
     */
 
         $this->assertInstanceOf(
-            \Illuminate\Support\Carbon::class,
+            Carbon::class,
             $payment->paid_at
         );
 
         $this->assertInstanceOf(
-            \Illuminate\Support\Carbon::class,
+            Carbon::class,
             $payment->expires_at
         );
     }
@@ -264,14 +286,13 @@ public function test_order_has_one_payment(): void
             'reference' => $reference,
         ]);
 
-
         /*
          * Creating another payment with the same reference
          * should cause the database UNIQUE constraint to fail.
          */
 
         $this->expectException(
-            \Illuminate\Database\QueryException::class
+            QueryException::class
         );
 
         Payment::factory()->create([
@@ -281,7 +302,6 @@ public function test_order_has_one_payment(): void
 
     public function test_payment_has_many_attempts(): void
     {
-
 
         /*
             * Create the parent payment.
@@ -348,5 +368,4 @@ public function test_order_has_one_payment(): void
             $attempt->payment->is($payment)
         );
     }
-
 }
