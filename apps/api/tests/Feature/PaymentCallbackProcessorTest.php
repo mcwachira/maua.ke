@@ -10,9 +10,10 @@ use App\Models\Payment;
 use App\Models\PaymentAttempt;
 use App\Models\PaymentCallback;
 use App\Models\PaymentTransaction;
+use App\Services\Payments\PaymentCallbackProcessor;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Database\QueryException;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
 class PaymentCallbackProcessorTest extends TestCase
@@ -45,7 +46,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
@@ -64,6 +65,9 @@ class PaymentCallbackProcessorTest extends TestCase
             'status' => PaymentStatus::Processing,
         ]);
 
+        $order = $payment->order;
+
+        $this->assertSame('pending', $order->payment_status);
         $attempt = PaymentAttempt::factory()->create([
             'payment_id' => $payment->id,
             'provider' => PaymentProvider::Mpesa,
@@ -81,18 +85,21 @@ class PaymentCallbackProcessorTest extends TestCase
                 'result_code' => 0,
                 'result_description' => 'Success',
             ],
-        ]);
 
+        ]);
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
 
         $payment->refresh();
+        $order->refresh();
 
         $this->assertSame(PaymentStatus::Paid, $payment->status);
         $this->assertNotNull($payment->paid_at);
+        $this->assertSame('paid', $order->payment_status);
+
     }
 
     public function test_successful_callback_creates_captured_transaction(): void
@@ -122,7 +129,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
@@ -165,7 +172,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
@@ -202,7 +209,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
@@ -237,7 +244,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
@@ -277,7 +284,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
@@ -320,7 +327,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
@@ -358,7 +365,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($callback);
@@ -403,7 +410,7 @@ class PaymentCallbackProcessorTest extends TestCase
         $secondCallback = PaymentCallback::factory()->create($callbackData);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($firstCallback);
@@ -451,7 +458,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($successfulCallback);
@@ -512,7 +519,7 @@ class PaymentCallbackProcessorTest extends TestCase
         ]);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         try {
@@ -561,7 +568,7 @@ class PaymentCallbackProcessorTest extends TestCase
         $secondCallback = PaymentCallback::factory()->create($callbackData);
 
         $processor = app(
-            \App\Services\Payments\PaymentCallbackProcessor::class
+            PaymentCallbackProcessor::class
         );
 
         $processor->process($firstCallback);
@@ -581,4 +588,3 @@ class PaymentCallbackProcessorTest extends TestCase
         $this->assertNull($secondCallback->processing_error);
     }
 }
-

@@ -75,25 +75,23 @@ class PaymentCallbackProcessor
 
                 $successful = (int) $resultCode === 0;
 
+                // Prevent duplicate failed transactions for the same attempt.
+                if (! $successful) {
+                    $alreadyFailed = PaymentTransaction::query()
+                        ->where('payment_attempt_id', $attempt->id)
+                        ->where('type', PaymentTransactionType::Failed)
+                        ->exists();
 
-            // Prevent duplicate failed transactions for the same attempt.
-            if (! $successful) {
-                $alreadyFailed = PaymentTransaction::query()
-                    ->where('payment_attempt_id', $attempt->id)
-                    ->where('type', PaymentTransactionType::Failed)
-                    ->exists();
+                    if ($alreadyFailed) {
+                        $callback->update([
+                            'processed' => true,
+                            'processed_at' => now(),
+                            'processing_error' => null,
+                        ]);
 
-                if ($alreadyFailed) {
-                    $callback->update([
-                        'processed' => true,
-                        'processed_at' => now(),
-                        'processing_error' => null,
-                    ]);
-
-                    return;
+                        return;
+                    }
                 }
-            }
-
 
                 if ($successful) {
                     $attempt->update([
@@ -104,6 +102,13 @@ class PaymentCallbackProcessor
                     $payment->update([
                         'status' => PaymentStatus::Paid,
                         'paid_at' => now(),
+                    ]);
+                    $order = $payment->order()
+                        ->lockForUpdate()
+                        ->firstOrFail();
+
+                    $order->update([
+                        'payment_status' => 'paid',
                     ]);
 
                     PaymentTransaction::create([
@@ -163,7 +168,7 @@ class PaymentCallbackProcessor
                     ->where('processed', false)
                     ->update([
                         'processing_error' => mb_substr(
-                            get_class($exception) . ': ' . $exception->getMessage(),
+                            get_class($exception).': '.$exception->getMessage(),
                             0,
                             4000
                         ),
