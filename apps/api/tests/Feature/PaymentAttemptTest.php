@@ -6,15 +6,15 @@ use App\Enums\PaymentAttemptStatus;
 use App\Enums\PaymentProvider;
 use App\Models\Payment;
 use App\Models\PaymentAttempt;
-use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Foundation\Testing\WithFaker;
 use Illuminate\Database\QueryException;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Tests\TestCase;
 
 class PaymentAttemptTest extends TestCase
 {
-        /*
+    /*
      * Give every test a fresh database.
      *
      * This keeps tests independent from each other.
@@ -22,7 +22,7 @@ class PaymentAttemptTest extends TestCase
 
     use RefreshDatabase;
 
-    public function test_payment_attempt_belongs_to_payments():void
+    public function test_payment_attempt_belongs_to_payments(): void
     {
 
         /*
@@ -48,9 +48,8 @@ class PaymentAttemptTest extends TestCase
         );
     }
 
-    public function test_payment_casts_status_to_enum():void
+    public function test_payment_casts_status_to_enum(): void
     {
-
 
         /*
          * Store the attempt with a specific enum value.
@@ -95,8 +94,7 @@ class PaymentAttemptTest extends TestCase
         );
     }
 
-
-    public function test_payment_attempt_stores_amount_as_integer_minor_units():void
+    public function test_payment_attempt_stores_amount_as_integer_minor_units(): void
     {
 
         /*
@@ -112,7 +110,7 @@ class PaymentAttemptTest extends TestCase
         $this->assertSame(350000, $attempt->amount_minor);
     }
 
-    public function test_payment_attempt_number_can_be_used_for_different_payments():void
+    public function test_payment_attempt_number_can_be_used_for_different_payments(): void
     {
 
         /*
@@ -160,18 +158,15 @@ class PaymentAttemptTest extends TestCase
       * is perfectly valid.
       */
 
-
         // Create two completely separate payments.
         $paymentOne = Payment::factory()->create();
         $paymentTwo = Payment::factory()->create();
-
 
         // Payment #1 can have attempt #1.
         $attemptOne = PaymentAttempt::factory()->create([
             'payment_id' => $paymentOne->id,
             'attempt_number' => 1,
         ]);
-
 
         // Payment #2 can ALSO have attempt #1.
         //
@@ -244,8 +239,7 @@ class PaymentAttemptTest extends TestCase
         $attempt = PaymentAttempt::factory()->create([
             'status' => PaymentAttemptStatus::Failed,
             'failure_code' => 'INSUFFICIENT_FUNDS',
-            'failure_message' =>
-                'The customer did not have sufficient funds.',
+            'failure_message' => 'The customer did not have sufficient funds.',
         ]);
 
         /*
@@ -269,6 +263,7 @@ class PaymentAttemptTest extends TestCase
             $attempt->failure_message
         );
     }
+
     public function test_payment_attempt_casts_started_and_completed_dates(): void
     {
         /*
@@ -294,5 +289,83 @@ class PaymentAttemptTest extends TestCase
             Carbon::class,
             $attempt->completed_at
         );
+    }
+
+    public function test_payment_cannot_have_multiple_active_attempts(): void
+    {
+        $payment = Payment::factory()->create();
+
+        PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'attempt_number' => 1,
+            'status' => PaymentAttemptStatus::Processing,
+        ]);
+
+        $this->expectException(
+            UniqueConstraintViolationException::class
+        );
+
+        PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'attempt_number' => 2,
+            'status' => PaymentAttemptStatus::Pending,
+        ]);
+    }
+
+    public function test_payment_can_have_multiple_failed_attempts_and_one_active_attempt(): void
+    {
+        $payment = Payment::factory()->create();
+
+        PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'attempt_number' => 1,
+            'status' => PaymentAttemptStatus::Failed,
+        ]);
+
+        PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'attempt_number' => 2,
+            'status' => PaymentAttemptStatus::Failed,
+
+        ]);
+
+        $attempt = PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'attempt_number' => 3,
+            'status' => PaymentAttemptStatus::Pending,
+        ]);
+
+        $this->assertDatabaseCount('payment_attempts', 3);
+
+        $this->assertSame(3, $payment->attempts()->count());
+
+        $this->assertSame(
+            PaymentAttemptStatus::Pending,
+            $attempt->status
+        );
+    }
+
+    public function test_cannot_reactivate_attempt_when_another_attempt_is_active(): void
+    {
+        $payment = Payment::factory()->create();
+
+        $failedAttempt = PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'attempt_number' => 1,
+            'status' => PaymentAttemptStatus::Failed,
+        ]);
+
+        PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'attempt_number' => 2,
+            'status' => PaymentAttemptStatus::Processing,
+        ]);
+        $this->expectException(
+            UniqueConstraintViolationException::class
+        );
+
+        $failedAttempt->update([
+            'status' => PaymentAttemptStatus::Pending,
+        ]);
     }
 }

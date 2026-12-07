@@ -5,6 +5,8 @@ namespace App\Services\Payments;
 use App\Enums\PaymentAttemptStatus;
 use App\Enums\PaymentStatus;
 use App\Enums\PaymentTransactionType;
+use App\Models\Order;
+use App\Models\Payment;
 use App\Models\PaymentAttempt;
 use App\Models\PaymentCallback;
 use App\Models\PaymentTransaction;
@@ -31,13 +33,14 @@ class PaymentCallbackProcessor
                 }
 
                 // Find and lock the matching payment attempt.
+
+                // Identify the matching payment attempt without locking it yet.
                 $attempt = PaymentAttempt::query()
                     ->where('provider', $callback->provider->value)
                     ->where(
                         'provider_reference',
                         $callback->provider_reference
                     )
-                    ->lockForUpdate()
                     ->firstOrFail();
 
                 // This processor currently handles M-Pesa callbacks only.
@@ -52,8 +55,26 @@ class PaymentCallbackProcessor
                     return;
                 }
 
-                // Lock the associated payment before changing its state.
-                $payment = $attempt->payment()
+                // Identify the parent payment before acquiring business record locks.
+                $payment = Payment::query()
+                    ->findOrFail($attempt->payment_id);
+
+                // Lock the order first.
+                $order = Order::query()
+                    ->lockForUpdate()
+                    ->findOrFail($payment->order_id);
+
+                // Lock the payment second and verify its relationship.
+                $payment = $order->payment()
+                    ->whereKey($payment->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                // Lock the payment attempt last and revalidate its identity.
+                $attempt = $payment->attempts()
+                    ->whereKey($attempt->id)
+                    ->where('provider', $callback->provider->value)
+                    ->where('provider_reference', $callback->provider_reference)
                     ->lockForUpdate()
                     ->firstOrFail();
 
@@ -103,10 +124,6 @@ class PaymentCallbackProcessor
                         'status' => PaymentStatus::Paid,
                         'paid_at' => now(),
                     ]);
-                    $order = $payment->order()
-                        ->lockForUpdate()
-                        ->firstOrFail();
-
                     $order->update([
                         'payment_status' => 'paid',
                     ]);

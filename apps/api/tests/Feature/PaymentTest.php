@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Enums\PaymentAttemptStatus;
 use App\Enums\PaymentMethod;
 use App\Enums\PaymentProvider;
 use App\Enums\PaymentStatus;
@@ -302,47 +303,31 @@ class PaymentTest extends TestCase
 
     public function test_payment_has_many_attempts(): void
     {
-
-        /*
-            * Create the parent payment.
-         */
         $payment = Payment::factory()->create();
 
-        /*
-         * A payment can have multiple attempts.
-         *
-         * For example:
-         *
-         * Attempt 1 → failed
-         * Attempt 2 → failed
-         * Attempt 3 → succeeded
-         *
-         * Each attempt belongs to the same payment.
-         */
-
+        // First unsuccessful payment attempt.
         PaymentAttempt::factory()->for($payment)->create([
             'attempt_number' => 1,
+            'status' => PaymentAttemptStatus::Failed,
         ]);
 
+        // Second unsuccessful payment attempt.
         PaymentAttempt::factory()->for($payment)->create([
             'attempt_number' => 2,
+            'status' => PaymentAttemptStatus::Failed,
         ]);
 
+        // Third attempt is currently active.
         PaymentAttempt::factory()->for($payment)->create([
             'attempt_number' => 3,
+            'status' => PaymentAttemptStatus::Pending,
         ]);
 
-        /*
-         * Reload the payment and attempts its attempts\
-         *
-         * We should get all three attempts
-         */
-
+        // Verify that the payment retains all three attempts.
         $this->assertCount(
             3,
             $payment->fresh()->attempts
         );
-
     }
 
     public function test_payment_attempt_belongs_to_payment(): void
