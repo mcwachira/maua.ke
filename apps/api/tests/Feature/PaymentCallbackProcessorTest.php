@@ -14,11 +14,52 @@ use App\Services\Payments\PaymentCallbackProcessor;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class PaymentCallbackProcessorTest extends TestCase
 {
     use RefreshDatabase;
+
+    public static function malformedResultCodes(): array
+    {
+        return [
+            'invalid string' => ['invalid'],
+            'empty string' => [''],
+            'boolean false' => [false],
+            'boolean true' => [true],
+            'decimal number' => [0.5],
+            'negative integer' => [-1],
+            'negative string' => ['-1'],
+            'whitespace' => [' '],
+            'decimal string' => ['0.5'],
+            'alphanumeric string' => ['0abc'],
+            'empty array' => [[]],
+            'non-empty array' => [[0]],
+            'double zero' => ['00'],
+            'multiple zeros' => ['000'],
+            'leading zero failure code' => ['01032'],
+            'positive sign' => ['+0'],
+            'leading whitespace' => [' 0'],
+            'trailing whitespace' => ['0 '],
+        ];
+    }
+
+    public static function successfulResultCodes(): array
+    {
+        return [
+            'integer zero' => [0],
+            'string zero' => ['0'],
+        ];
+    }
+
+    public static function cancellationResultCodes(): array
+    {
+        return [
+            'integer cancellation code' => [1032],
+            'string cancellation code' => ['1032'],
+        ];
+    }
 
     public function test_successful_callback_marks_payment_attempt_as_succeeded(): void
     {
@@ -59,8 +100,10 @@ class PaymentCallbackProcessorTest extends TestCase
         );
     }
 
-    public function test_successful_callback_marks_payment_as_paid(): void
-    {
+    #[DataProvider('successfulResultCodes')]
+    public function test_successful_callback_marks_payment_as_paid(
+        int|string $resultCode
+    ): void {
         $payment = Payment::factory()->create([
             'status' => PaymentStatus::Processing,
         ]);
@@ -82,7 +125,7 @@ class PaymentCallbackProcessorTest extends TestCase
             'provider_reference' => 'WS_CO_123456',
             'event_type' => 'payment.completed',
             'payload' => [
-                'result_code' => 0,
+                'result_code' => $resultCode,
                 'result_description' => 'Success',
             ],
 
@@ -218,46 +261,65 @@ class PaymentCallbackProcessorTest extends TestCase
         $this->assertDatabaseCount('payment_transactions', 1);
     }
 
-    public function test_failed_callback_marks_payment_attempt_as_failed(): void
-    {
+    #[DataProvider('cancellationResultCodes')]
+    public function test_cancellation_callback_marks_payment_attempt_as_cancelled(
+        int|string $resultCode
+    ): void {
         $payment = Payment::factory()->create([
             'status' => PaymentStatus::Processing,
+            'paid_at' => null,
         ]);
 
         $attempt = PaymentAttempt::factory()->create([
             'payment_id' => $payment->id,
             'provider' => PaymentProvider::Mpesa,
-            'provider_reference' => 'WS_CO_FAILED_123',
+            'provider_reference' => 'WS_CO_CANCELLED_123',
+            'amount_minor' => $payment->amount_minor,
             'status' => PaymentAttemptStatus::Processing,
+            'completed_at' => null,
         ]);
 
         $callback = PaymentCallback::factory()->create([
             'payment_id' => $payment->id,
             'payment_attempt_id' => $attempt->id,
             'provider' => PaymentProvider::Mpesa,
-            'provider_reference' => 'WS_CO_FAILED_123',
+            'provider_reference' => 'WS_CO_CANCELLED_123',
             'event_type' => 'payment.failed',
             'payload' => [
-                'result_code' => 1032,
+                'result_code' => $resultCode,
                 'result_description' => 'Request cancelled by user.',
             ],
         ]);
 
-        $processor = app(
-            PaymentCallbackProcessor::class
-        );
+        $processor = app(PaymentCallbackProcessor::class);
 
         $processor->process($callback);
 
         $attempt->refresh();
 
         $this->assertSame(
-            PaymentAttemptStatus::Failed,
+            PaymentAttemptStatus::Cancelled,
             $attempt->status
         );
+
+        $this->assertSame('1032', $attempt->failure_code);
+
+        $this->assertSame(
+            'Request cancelled by user.',
+            $attempt->failure_message
+        );
+
+        $this->assertNotNull($attempt->completed_at);
+
+        $this->assertSame(
+            PaymentStatus::Processing,
+            $payment->fresh()->status
+        );
+
+        $this->assertNull($payment->fresh()->paid_at);
     }
 
-    public function test_failed_callback_creates_failed_transaction(): void
+    public function test_cancellation_callback_creates_cancelled_transaction(): void
     {
         $payment = Payment::factory()->create([
             'status' => PaymentStatus::Processing,
@@ -292,7 +354,7 @@ class PaymentCallbackProcessorTest extends TestCase
         $this->assertDatabaseHas('payment_transactions', [
             'payment_id' => $payment->id,
             'payment_attempt_id' => $attempt->id,
-            'type' => 'failed',
+            'type' => 'cancelled',
             'provider_reference' => 'WS_CO_FAILED_TXN_123',
             'amount_minor' => 400000,
             'currency' => 'KES',
@@ -538,7 +600,7 @@ class PaymentCallbackProcessorTest extends TestCase
         $this->assertNotEmpty($callback->processing_error);
     }
 
-    public function test_two_failure_callbacks_for_same_attempt_do_not_duplicate_failed_transactions(): void
+    public function test_two_cancellation_callbacks_for_same_attempt_do_not_duplicate_cancelled_transactions(): void
     {
         $payment = Payment::factory()->create([
             'status' => PaymentStatus::Processing,
@@ -578,7 +640,7 @@ class PaymentCallbackProcessorTest extends TestCase
 
         $this->assertDatabaseHas('payment_transactions', [
             'payment_attempt_id' => $attempt->id,
-            'type' => 'failed',
+            'type' => 'cancelled',
         ]);
 
         $secondCallback->refresh();
@@ -586,5 +648,258 @@ class PaymentCallbackProcessorTest extends TestCase
         $this->assertTrue($secondCallback->processed);
         $this->assertNotNull($secondCallback->processed_at);
         $this->assertNull($secondCallback->processing_error);
+    }
+
+    #[DataProvider('malformedResultCodes')]
+    public function test_malformed_result_code_cannot_mark_payment_as_paid(
+        mixed $resultCode
+    ): void {
+        $payment = Payment::factory()->create([
+            'status' => PaymentStatus::Processing,
+            'paid_at' => null,
+        ]);
+
+        $order = $payment->order;
+
+        $attempt = PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'provider' => PaymentProvider::Mpesa,
+            'provider_reference' => 'WS_CO_INVALID_RESULT_123',
+            'amount_minor' => $payment->amount_minor,
+            'status' => PaymentAttemptStatus::Processing,
+            'completed_at' => null,
+        ]);
+
+        // Simulate a malformed provider callback.
+        $callback = PaymentCallback::factory()->create([
+            'payment_id' => $payment->id,
+            'payment_attempt_id' => $attempt->id,
+            'provider' => PaymentProvider::Mpesa,
+            'provider_reference' => 'WS_CO_INVALID_RESULT_123',
+            'event_type' => 'payment.completed',
+            'payload' => [
+                'result_code' => $resultCode,
+                'result_description' => 'Malformed result code',
+            ],
+            'processed' => false,
+            'processed_at' => null,
+            'processing_error' => null,
+        ]);
+
+        $processor = app(PaymentCallbackProcessor::class);
+
+        $processor->process($callback);
+
+        $payment->refresh();
+        $attempt->refresh();
+        $order->refresh();
+        $callback->refresh();
+
+        // The payment must not be marked as paid.
+        $this->assertSame(
+            PaymentStatus::Processing,
+            $payment->status
+        );
+
+        $this->assertNull($payment->paid_at);
+
+        // The attempt must remain unresolved.
+        $this->assertSame(
+            PaymentAttemptStatus::Processing,
+            $attempt->status
+        );
+
+        $this->assertNull($attempt->completed_at);
+
+        // The order must remain unpaid.
+        $this->assertSame(
+            'pending',
+            $order->payment_status
+        );
+
+        // No financial transaction should be created.
+        $this->assertDatabaseCount('payment_transactions', 0);
+
+        // The malformed callback must remain diagnosable.
+        $this->assertFalse($callback->processed);
+        $this->assertNull($callback->processed_at);
+        $this->assertNotEmpty($callback->processing_error);
+    }
+
+    public function test_unknown_result_code_keeps_payment_attempt_unresolved(): void
+    {
+        $payment = Payment::factory()->create([
+            'status' => PaymentStatus::Processing,
+            'paid_at' => null,
+        ]);
+
+        $order = $payment->order;
+
+        $attempt = PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'provider' => PaymentProvider::Mpesa,
+            'provider_reference' => 'WS_CO_UNKNOWN_RESULT_123',
+            'amount_minor' => $payment->amount_minor,
+            'status' => PaymentAttemptStatus::Processing,
+            'completed_at' => null,
+            'failure_code' => null,
+            'failure_message' => null,
+        ]);
+
+        $callback = PaymentCallback::factory()->create([
+            'payment_id' => $payment->id,
+            'payment_attempt_id' => $attempt->id,
+            'provider' => PaymentProvider::Mpesa,
+            'provider_reference' => 'WS_CO_UNKNOWN_RESULT_123',
+            'event_type' => 'payment.failed',
+            'payload' => [
+                'result_code' => 999999,
+                'result_description' => 'Unknown provider result',
+            ],
+            'processed' => false,
+            'processed_at' => null,
+            'processing_error' => null,
+        ]);
+
+        $processor = app(PaymentCallbackProcessor::class);
+
+        $processor->process($callback);
+
+        $payment->refresh();
+        $attempt->refresh();
+        $order->refresh();
+        $callback->refresh();
+
+        // The overall payment must remain unresolved.
+        $this->assertSame(
+            PaymentStatus::Processing,
+            $payment->status
+        );
+
+        $this->assertNull($payment->paid_at);
+
+        // The attempt must remain active.
+        $this->assertSame(
+            PaymentAttemptStatus::Processing,
+            $attempt->status
+        );
+
+        $this->assertNull($attempt->completed_at);
+        $this->assertNull($attempt->failure_code);
+        $this->assertNull($attempt->failure_message);
+
+        // The order must remain unpaid.
+        $this->assertSame(
+            'pending',
+            $order->payment_status
+        );
+
+        // No definitive financial outcome has been established.
+        $this->assertDatabaseCount('payment_transactions', 0);
+
+        // Preserve the callback for investigation.
+        $this->assertFalse($callback->processed);
+        $this->assertNull($callback->processed_at);
+        $this->assertNotEmpty($callback->processing_error);
+    }
+
+    public function test_cancellation_callback_preserves_historical_failed_transaction(): void
+    {
+        $payment = Payment::factory()->create([
+            'status' => PaymentStatus::Processing,
+            'paid_at' => null,
+        ]);
+
+        $attempt = PaymentAttempt::factory()->create([
+            'payment_id' => $payment->id,
+            'provider' => PaymentProvider::Mpesa,
+            'provider_reference' => 'WS_CO_HISTORICAL_FAILURE_123',
+            'amount_minor' => $payment->amount_minor,
+            'status' => PaymentAttemptStatus::Failed,
+            'failure_code' => '1032',
+            'failure_message' => 'Request cancelled by user.',
+            'completed_at' => now()->subDay(),
+        ]);
+
+        // Simulate a transaction recorded before cancellation
+        // classification was introduced.
+        $transaction = PaymentTransaction::factory()->create([
+            'payment_id' => $payment->id,
+            'payment_attempt_id' => $attempt->id,
+            'type' => PaymentTransactionType::Failed,
+            'provider_reference' => $attempt->provider_reference,
+            'amount_minor' => $attempt->amount_minor,
+            'currency' => $payment->currency,
+            'metadata' => [
+                'result_code' => 1032,
+                'result_description' => 'Request cancelled by user.',
+            ],
+        ]);
+
+        $originalCompletedAt = $attempt->completed_at->copy();
+
+        // Simulate the provider sending the cancellation again.
+        $callback = PaymentCallback::factory()->create([
+            'payment_id' => $payment->id,
+            'payment_attempt_id' => $attempt->id,
+            'provider' => PaymentProvider::Mpesa,
+            'provider_reference' => $attempt->provider_reference,
+            'event_type' => 'payment.failed',
+            'payload' => [
+                'result_code' => 1032,
+                'result_description' => 'Request cancelled by user.',
+            ],
+            'processed' => false,
+            'processed_at' => null,
+            'processing_error' => null,
+        ]);
+
+        $processor = app(PaymentCallbackProcessor::class);
+
+        $processor->process($callback);
+
+        $attempt->refresh();
+        $payment->refresh();
+        $transaction->refresh();
+        $callback->refresh();
+
+        // Preserve the original transaction.
+        $this->assertDatabaseCount('payment_transactions', 1);
+
+        $this->assertSame(
+            PaymentTransactionType::Failed,
+            $transaction->type
+        );
+
+        // Do not create a new cancellation transaction.
+        $this->assertDatabaseMissing('payment_transactions', [
+            'payment_attempt_id' => $attempt->id,
+            'type' => 'cancelled',
+        ]);
+
+        // Preserve the historical attempt.
+        $this->assertSame(
+            PaymentAttemptStatus::Failed,
+            $attempt->status
+        );
+
+        $this->assertTrue(
+            $originalCompletedAt->equalTo($attempt->completed_at)
+        );
+
+        $this->assertSame('1032', $attempt->failure_code);
+
+        // The overall payment must remain unresolved.
+        $this->assertSame(
+            PaymentStatus::Processing,
+            $payment->status
+        );
+
+        $this->assertNull($payment->paid_at);
+
+        // The duplicate callback must be acknowledged.
+        $this->assertTrue($callback->processed);
+        $this->assertNotNull($callback->processed_at);
+        $this->assertNull($callback->processing_error);
     }
 }

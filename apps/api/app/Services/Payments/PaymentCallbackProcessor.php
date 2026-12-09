@@ -32,8 +32,6 @@ class PaymentCallbackProcessor
                     return;
                 }
 
-                // Find and lock the matching payment attempt.
-
                 // Identify the matching payment attempt without locking it yet.
                 $attempt = PaymentAttempt::query()
                     ->where('provider', $callback->provider->value)
@@ -48,10 +46,26 @@ class PaymentCallbackProcessor
                     return;
                 }
 
-                // Leave callbacks without a result code pending.
+                // Extract the provider result code.
                 $resultCode = $callback->payload['result_code'] ?? null;
 
+                // Leave callbacks without a result code pending.
                 if ($resultCode === null) {
+                    return;
+                }
+
+                // Accept only non-negative integers or digit-only strings.
+                if (
+                    ! (is_int($resultCode) && $resultCode >= 0)
+                    && ! (
+                        is_string($resultCode)
+                        && preg_match('/\A(?:0|[1-9][0-9]*)\z/', $resultCode) === 1
+                    )
+                ) {
+                    $callback->update([
+                        'processing_error' => 'Invalid M-Pesa result code.',
+                    ]);
+
                     return;
                 }
 
@@ -94,16 +108,37 @@ class PaymentCallbackProcessor
                     return;
                 }
 
-                $successful = (int) $resultCode === 0;
+                $successful = $resultCode === 0 || $resultCode === '0';
 
-                // Prevent duplicate failed transactions for the same attempt.
+                // Recognize only explicitly supported failure result codes.
+                $isCancellation = in_array(
+                    $resultCode,
+                    [1032, '1032'],
+                    true
+                );
+
+                // Keep uncertain payment outcomes unresolved.
+                if (! $successful && ! $isCancellation) {
+                    $callback->update([
+                        'processing_error' => 'Unrecognized M-Pesa result code: '
+                            .$resultCode,
+                    ]);
+
+                    return;
+                }
+
+                // Prevent duplicate cancellation transactions and preserve
+                // compatibility with historical failed transactions.
                 if (! $successful) {
-                    $alreadyFailed = PaymentTransaction::query()
+                    $alreadyRecorded = PaymentTransaction::query()
                         ->where('payment_attempt_id', $attempt->id)
-                        ->where('type', PaymentTransactionType::Failed)
+                        ->whereIn('type', [
+                            PaymentTransactionType::Failed->value,
+                            PaymentTransactionType::Cancelled->value,
+                        ])
                         ->exists();
 
-                    if ($alreadyFailed) {
+                    if ($alreadyRecorded) {
                         $callback->update([
                             'processed' => true,
                             'processed_at' => now(),
@@ -142,19 +177,20 @@ class PaymentCallbackProcessor
                         ],
                     ]);
                 } else {
+
                     $attempt->update([
-                        'status' => PaymentAttemptStatus::Failed,
+                        'status' => PaymentAttemptStatus::Cancelled,
                         'completed_at' => now(),
                         'failure_code' => (string) $resultCode,
                         'failure_message' => $callback->payload[
                             'result_description'
-                            ] ?? 'The payment provider reported a failure.',
+                            ] ?? 'The payment provider reported a cancellation.',
                     ]);
 
                     PaymentTransaction::create([
                         'payment_id' => $payment->id,
                         'payment_attempt_id' => $attempt->id,
-                        'type' => PaymentTransactionType::Failed,
+                        'type' => PaymentTransactionType::Cancelled,
                         'provider_reference' => $callback->provider_reference,
                         'amount_minor' => $attempt->amount_minor,
                         'currency' => $payment->currency,
