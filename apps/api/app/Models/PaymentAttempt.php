@@ -4,15 +4,15 @@ namespace App\Models;
 
 use App\Enums\PaymentAttemptStatus;
 use App\Enums\PaymentProvider;
-use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class PaymentAttempt extends Model
 {
-
     use HasFactory;
+
     protected $fillable = [
         'payment_id',
         'attempt_number',
@@ -28,21 +28,24 @@ class PaymentAttempt extends Model
         'completed_at',
     ];
 
-    protected  function casts():array
+    protected function casts(): array
     {
         return [
-            'payment_id'=>'integer',
-            'attempt_number'=>'integer',
-            'amount_minor'=>'integer',
+            'payment_id' => 'integer',
+            'attempt_number' => 'integer',
+            'amount_minor' => 'integer',
 
-            'provider'=>    PaymentProvider::class,
-            'status'=>PaymentAttemptStatus::class,
+            'provider' => PaymentProvider::class,
+            'status' => PaymentAttemptStatus::class,
 
-            'request_payload' =>'array',
-            'response_payload' =>'array',
+            'request_payload' => 'array',
+            'response_payload' => 'array',
 
-            'started_at'=>'datetime',
-            'completed_at'=>'datetime',
+            'started_at' => 'datetime',
+            'completed_at' => 'datetime',
+
+            'non_payment_verified_at' => 'datetime',
+            'non_payment_verification_payload' => 'array',
         ];
     }
 

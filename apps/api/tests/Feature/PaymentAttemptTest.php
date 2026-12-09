@@ -6,7 +6,7 @@ use App\Enums\PaymentAttemptStatus;
 use App\Enums\PaymentProvider;
 use App\Models\Payment;
 use App\Models\PaymentAttempt;
-use Illuminate\Database\QueryException;
+use Illuminate\Database\Eloquent\MassAssignmentException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -110,37 +110,28 @@ class PaymentAttemptTest extends TestCase
         $this->assertSame(350000, $attempt->amount_minor);
     }
 
-    public function test_payment_attempt_number_can_be_used_for_different_payments(): void
+    public function test_payment_attempt_number_must_be_unique_within_payment(): void
     {
-
-        /*
-      * Create the parent payment.
-      */
         $payment = Payment::factory()->create();
 
-        /*
-         * the First attempt gets number 1
-         */
-
+        // Use a terminal status to avoid triggering
+        // the single-active-attempt constraint.
         PaymentAttempt::factory()->create([
             'payment_id' => $payment->id,
             'attempt_number' => 1,
+            'status' => PaymentAttemptStatus::Failed,
         ]);
 
-        /*
-       * The migration contains a composite UNIQUE constraint:
-       *
-       * UNIQUE(payment_id, attempt_number)
-       *
-       * Therefore another attempt #1 for the same payment
-       * must fail.
-       */
+        $this->expectException(
+            UniqueConstraintViolationException::class
+        );
 
-        $this->expectException(QueryException::class);
-
+        // Another attempt with the same number must fail,
+        // even when neither attempt is active.
         PaymentAttempt::factory()->create([
             'payment_id' => $payment->id,
             'attempt_number' => 1,
+            'status' => PaymentAttemptStatus::Failed,
         ]);
     }
 
@@ -367,5 +358,110 @@ class PaymentAttemptTest extends TestCase
         $failedAttempt->update([
             'status' => PaymentAttemptStatus::Pending,
         ]);
+    }
+
+    public function test_payment_attempt_is_unverified_by_default(): void
+    {
+        $attempt = PaymentAttempt::factory()->create();
+
+        $attempt->refresh();
+
+        $this->assertNull($attempt->non_payment_verified_at);
+        $this->assertNull($attempt->non_payment_verification_source);
+        $this->assertNull($attempt->non_payment_verification_payload);
+    }
+
+    public function test_payment_attempt_can_store_non_payment_verification(): void
+    {
+        $attempt = PaymentAttempt::factory()->create([
+            'status' => PaymentAttemptStatus::Cancelled,
+            'provider_reference' => 'TEST_CHECKOUT_REQUEST_ID',
+            'completed_at' => now()->subMinute(),
+        ]);
+
+        $verifiedAt = now()->startOfSecond();
+
+        $payload = [
+            'checkout_request_id' => $attempt->provider_reference,
+            'result_code' => 1032,
+        ];
+
+        $attempt->non_payment_verified_at = $verifiedAt;
+        $attempt->non_payment_verification_source = 'mpesa_stk_query';
+        $attempt->non_payment_verification_payload = $payload;
+
+        $attempt->save();
+        $attempt->refresh();
+
+        $this->assertInstanceOf(
+            Carbon::class,
+            $attempt->non_payment_verified_at
+        );
+
+        $this->assertTrue(
+            $verifiedAt->equalTo($attempt->non_payment_verified_at)
+        );
+
+        $this->assertSame(
+            'mpesa_stk_query',
+            $attempt->non_payment_verification_source
+        );
+
+        $this->assertIsArray(
+            $attempt->non_payment_verification_payload
+        );
+
+        $this->assertSame(
+            $payload,
+            $attempt->non_payment_verification_payload
+        );
+
+        $this->assertSame(
+            PaymentAttemptStatus::Cancelled,
+            $attempt->status
+        );
+    }
+
+    public function test_non_payment_verification_fields_are_protected_from_mass_assignment(): void
+    {
+        $attempt = PaymentAttempt::factory()->create([
+            'status' => PaymentAttemptStatus::Cancelled,
+        ]);
+
+        $attributes = [
+            'non_payment_verified_at' => now(),
+            'non_payment_verification_source' => 'mpesa_stk_query',
+            'non_payment_verification_payload' => [
+                'result_code' => 1032,
+            ],
+        ];
+
+        // Verification fields must not be mass assignable
+
+        foreach (array_keys($attributes) as $attribute) {
+            $this->assertFalse(
+                $attempt->isFillable($attribute)
+            );
+        }
+
+        // Attempt  to assign verification evidence through fill()
+
+        try {
+            $attempt->fill($attributes);
+            $attempt->save();
+        } catch (MassAssignmentException $exception) {
+            // Strict mass assignment protection may reject the operation.
+        }
+        $attempt->refresh();
+
+        // No verification evidence should have been persisted.
+        $this->assertNull($attempt->non_payment_verified_at);
+        $this->assertNull($attempt->non_payment_verification_source);
+        $this->assertNull($attempt->non_payment_verification_payload);
+
+        $this->assertSame(
+            PaymentAttemptStatus::Cancelled,
+            $attempt->status
+        );
     }
 }
