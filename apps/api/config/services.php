@@ -34,5 +34,25 @@ return [
             'channel' => env('SLACK_BOT_USER_DEFAULT_CHANNEL'),
         ],
     ],
+    'mpesa' => [
+        'environment' => env('MPESA_ENV', 'sandbox'),
+
+        'consumer_key' => env('MPESA_CONSUMER_KEY'),
+        'consumer_secret' => env('MPESA_CONSUMER_SECRET'),
+
+        'shortcode' => env('MPESA_SHORTCODE'),
+        'passkey' => env('MPESA_PASSKEY'),
+
+        'callback_url' => env('MPESA_CALLBACK_URL'),
+        'callback_token' => env('MPESA_CALLBACK_TOKEN'),
+
+        'base_urls' => [
+            'sandbox' => 'https://sandbox.safaricom.co.ke',
+            'production' => 'https://api.safaricom.co.ke',
+        ],
+
+        'timeout' => env('MPESA_TIMEOUT', 30),
+        'connect_timeout' => env('MPESA_CONNECT_TIMEOUT', 10),
+    ],
 
 ];
