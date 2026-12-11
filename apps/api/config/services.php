@@ -41,6 +41,8 @@ return [
         'consumer_secret' => env('MPESA_CONSUMER_SECRET'),
 
         'shortcode' => env('MPESA_SHORTCODE'),
+        'party_b' => env('MPESA_PARTY_B'),
+        'transaction_type' => env('MPESA_TRANSACTION_TYPE'),
         'passkey' => env('MPESA_PASSKEY'),
 
         'callback_url' => env('MPESA_CALLBACK_URL'),
@@ -54,5 +56,4 @@ return [
         'timeout' => env('MPESA_TIMEOUT', 30),
         'connect_timeout' => env('MPESA_CONNECT_TIMEOUT', 10),
     ],
-
 ];
