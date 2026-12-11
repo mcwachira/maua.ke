@@ -44,13 +44,7 @@ x-laravel-env: &laravel-env
   RECEIPT_STORAGE_DIR: /var/www/storage/receipts
   DOCUMENT_STORAGE_DIR: /var/www/storage/documents
 
-  PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-}
-  MPESA_CONSUMER_KEY: ${MPESA_CONSUMER_KEY:-}
-  MPESA_CONSUMER_SECRET: ${MPESA_CONSUMER_SECRET:-}
-  MPESA_SHORTCODE: ${MPESA_SHORTCODE:-}
-  MPESA_PASSKEY: ${MPESA_PASSKEY:-}
-  MPESA_ENV: ${MPESA_ENV:-sandbox}
-  MPESA_CALLBACK_URL: ${MPESA_CALLBACK_URL:-}
+
 
   # Mailpit replaces a real SMTP provider for local dev: every email the
   # app sends (order confirmations, password resets) is caught locally
@@ -107,7 +101,7 @@ services:
     # survive a `docker compose restart redis` while you're mid-checkout.
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6381:6379"
+      - "127.0.0.1:6381:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -291,7 +285,7 @@ services:
     environment:
       REDIS_HOSTS: local:redis:6379
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     depends_on:
       redis:
         condition: service_healthy
