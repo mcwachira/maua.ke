@@ -3,6 +3,7 @@
 namespace App\Services\Payments\Mpesa;
 
 use Carbon\CarbonImmutable;
+use Closure;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use RuntimeException;
@@ -27,7 +28,8 @@ class MpesaStkPushService
     public function initiate(
         string $phoneNumber,
         mixed $amountMinor,
-        string $accountReference
+        string $accountReference,
+        ?Closure $beforeSubmission = null
     ): array {
         $phoneNumber = $this->normalizePhoneNumber($phoneNumber);
 
@@ -174,6 +176,19 @@ class MpesaStkPushService
             'TransactionDesc' => 'Maua order',
         ];
 
+        // Allow the application to durably reserve this submission
+        // after validation and authentication, but before the HTTP request.
+        if ($beforeSubmission !== null) {
+            $beforeSubmission([
+                'environment' => 'sandbox',
+                'BusinessShortCode' => $shortcode,
+                'PartyB' => $partyB,
+                'TransactionType' => $transactionType,
+                'Amount' => $amount,
+                'AccountReference' => $accountReference,
+                'phone_last_four' => substr($phoneNumber, -4),
+            ]);
+        }
         // Never automatically retry a payment initiation request.
         try {
             $response = Http::acceptJson()
