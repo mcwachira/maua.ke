@@ -32,6 +32,12 @@ class PaymentCallbackProcessor
                     return;
                 }
 
+                // Prevent unverified M-Pesa notifications from triggering
+                // financial changes before independent verification.
+                if ($callback->event_type === 'mpesa.stk.unverified') {
+                    return;
+                }
+
                 // Identify the matching payment attempt without locking it yet.
                 $attempt = PaymentAttempt::query()
                     ->where('provider', $callback->provider->value)
