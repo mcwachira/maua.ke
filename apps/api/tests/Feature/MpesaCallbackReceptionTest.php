@@ -11,6 +11,7 @@ use App\Models\Payment;
 use App\Models\PaymentAttempt;
 use App\Models\PaymentCallback;
 use App\Models\User;
+use App\Services\Payments\Mpesa\MpesaCallbackVerificationService;
 use App\Services\Payments\PaymentCallbackProcessor;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -116,6 +117,20 @@ class MpesaCallbackReceptionTest extends TestCase
      */
     public function test_stores_success_notification_without_confirming_payment(): void
     {
+        // Reception must not automatically invoke
+        // payment processing or independent verification.
+        $processor = $this->mock(
+            PaymentCallbackProcessor::class
+        );
+
+        $processor->shouldNotReceive('process');
+
+        $verification = $this->mock(
+            MpesaCallbackVerificationService::class
+        );
+
+        $verification->shouldNotReceive('verify');
+
         $user = User::factory()->create();
 
         $order = Order::factory()->for($user)->create([
@@ -201,19 +216,22 @@ class MpesaCallbackReceptionTest extends TestCase
             'phone_last_four' => '5678',
         ], $callback->payload);
 
-        // Even if someone invokes the legacy processor,
-        // an unverified notification must not capture money.
-        app(PaymentCallbackProcessor::class)
-            ->process($callback);
+        $this->assertArrayNotHasKey(
+            'stk_query_observation',
+            $callback->payload
+        );
 
-        $this->assertFalse(
-            $callback->fresh()->processed
+        $this->assertArrayNotHasKey(
+            'financial_assessment',
+            $callback->payload
         );
 
         $this->assertSame(
             PaymentAttemptStatus::Processing,
             $attempt->fresh()->status
         );
+
+        $this->assertNull($attempt->fresh()->completed_at);
 
         $this->assertSame(
             PaymentStatus::Processing,

@@ -18,6 +18,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -36,13 +37,15 @@ class MpesaCallbackVerificationServiceTest extends TestCase
         config([
             'services.mpesa.environment' => 'sandbox',
             'services.mpesa.shortcode' => '174379',
+            'services.mpesa.party_b' => '174379',
+            'services.mpesa.transaction_type' => 'CustomerPayBillOnline',
         ]);
 
         Http::preventStrayRequests();
     }
 
     /**
-     * Create an unresolved payment with STK Push evidence.
+     * Create an unresolved payment with accepted STK Push evidence.
      */
     private function createFixture(): array
     {
@@ -132,6 +135,41 @@ class MpesaCallbackVerificationServiceTest extends TestCase
         );
     }
 
+    /**
+     * Verification must not change financial state.
+     */
+    private function assertUncaptured(
+        Order $order,
+        Payment $payment,
+        PaymentAttempt $attempt,
+        PaymentCallback $callback
+    ): void {
+        $this->assertSame(
+            PaymentAttemptStatus::Processing,
+            $attempt->fresh()->status
+        );
+
+        $this->assertNull($attempt->fresh()->completed_at);
+
+        $this->assertSame(
+            PaymentStatus::Processing,
+            $payment->fresh()->status
+        );
+
+        $this->assertNull($payment->fresh()->paid_at);
+
+        $this->assertSame(
+            'pending',
+            $order->fresh()->payment_status
+        );
+
+        $this->assertFalse($callback->fresh()->processed);
+
+        $this->assertNull($callback->fresh()->processed_at);
+
+        $this->assertDatabaseCount('payment_transactions', 0);
+    }
+
     public function test_correlates_and_verifies_without_capturing_payment(): void
     {
         [$order, $payment, $attempt, $callback] =
@@ -147,14 +185,11 @@ class MpesaCallbackVerificationServiceTest extends TestCase
                 $payment,
                 $attempt
             ): PaymentVerificationResult {
-                // The provider request must happen outside
-                // any database transaction.
-                $this->assertSame(
-                    0,
-                    DB::transactionLevel()
-                );
+                // External HTTP requests must occur
+                // outside database transactions.
+                $this->assertSame(0, DB::transactionLevel());
 
-                // The callback association must already exist.
+                // Associations must be persisted first.
                 $this->assertSame(
                     $payment->id,
                     $callback->fresh()->payment_id
@@ -183,45 +218,53 @@ class MpesaCallbackVerificationServiceTest extends TestCase
             $callback->payment_attempt_id
         );
 
-        $this->assertSame(
-            'paid',
-            $callback->payload['stk_query_observation']['status']
-        );
+        $observation = $callback->payload['stk_query_observation'];
 
-        $this->assertSame(
-            '0',
-            $callback->payload['stk_query_observation']['result_code']
-        );
+        $this->assertSame('paid', $observation['status']);
+
+        $this->assertSame('0', $observation['result_code']);
 
         $this->assertSame(
             self::CHECKOUT_REFERENCE,
-            $callback->payload['stk_query_observation']['provider_reference']
+            $observation['provider_reference']
         );
 
-        $this->assertFalse($callback->processed);
-
-        $this->assertNull($callback->processed_at);
+        $assessment = $callback->payload['financial_assessment'];
 
         $this->assertSame(
-            PaymentAttemptStatus::Processing,
-            $attempt->fresh()->status
+            'awaiting_financial_evidence',
+            $assessment['status']
         );
 
         $this->assertSame(
-            PaymentStatus::Processing,
-            $payment->fresh()->status
+            400000,
+            $assessment['expected_amount_minor']
         );
-
-        $this->assertNull($payment->fresh()->paid_at);
 
         $this->assertSame(
-            'pending',
-            $order->fresh()->payment_status
+            400000,
+            $assessment['reported_amount_minor']
         );
 
-        $this->assertDatabaseCount(
-            'payment_transactions',
-            0
+        $this->assertSame('KES', $assessment['currency']);
+
+        $this->assertTrue(
+            $assessment['callback_reports_success']
+        );
+
+        $this->assertTrue(
+            $assessment['query_reports_success']
+        );
+
+        $this->assertSame([], $assessment['issues']);
+
+        $this->assertFalse($assessment['capture_authorized']);
+
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
         );
     }
 
@@ -232,8 +275,8 @@ class MpesaCallbackVerificationServiceTest extends TestCase
 
         $response = $attempt->response_payload;
 
-        // Simulate a callback arriving before the
-        // STK Push response has been saved.
+        // The callback arrives before provider acceptance
+        // has been persisted.
         $attempt->update([
             'provider_reference' => null,
             'response_payload' => null,
@@ -250,9 +293,7 @@ class MpesaCallbackVerificationServiceTest extends TestCase
 
         $service->verify($callback);
 
-        $this->assertNull(
-            $callback->fresh()->payment_id
-        );
+        $this->assertNull($callback->fresh()->payment_id);
 
         $this->assertNull(
             $callback->fresh()->payment_attempt_id
@@ -263,7 +304,12 @@ class MpesaCallbackVerificationServiceTest extends TestCase
             $callback->fresh()->payload
         );
 
-        // Simulate the provider acceptance being saved later.
+        $this->assertArrayNotHasKey(
+            'financial_assessment',
+            $callback->fresh()->payload
+        );
+
+        // The provider acceptance is subsequently persisted.
         $attempt->update([
             'provider_reference' => self::CHECKOUT_REFERENCE,
             'response_payload' => $response,
@@ -287,8 +333,10 @@ class MpesaCallbackVerificationServiceTest extends TestCase
         );
 
         $this->assertFalse(
-            $callback->fresh()->processed
+            $callback->fresh()->payload['financial_assessment']['capture_authorized']
         );
+
+        $this->assertFalse($callback->fresh()->processed);
     }
 
     public function test_rejects_mismatched_merchant_reference(): void
@@ -299,9 +347,7 @@ class MpesaCallbackVerificationServiceTest extends TestCase
 
         $payload['merchant_request_id'] = 'different-merchant-request';
 
-        $callback->update([
-            'payload' => $payload,
-        ]);
+        $callback->update(['payload' => $payload]);
 
         $provider = $this->mock(MpesaProvider::class);
 
@@ -310,26 +356,41 @@ class MpesaCallbackVerificationServiceTest extends TestCase
         app(MpesaCallbackVerificationService::class)
             ->verify($callback);
 
-        $this->assertNull(
-            $callback->fresh()->payment_id
-        );
+        $this->assertNull($callback->fresh()->payment_id);
 
         $this->assertNull(
             $callback->fresh()->payment_attempt_id
         );
 
-        $this->assertFalse(
-            $callback->fresh()->processed
-        );
+        $this->assertFalse($callback->fresh()->processed);
     }
 
-    public function test_rejects_changed_merchant_configuration(): void
+    public static function changedMerchantConfigurations(): array
     {
+        return [
+            'changed shortcode' => [
+                'services.mpesa.shortcode',
+                '600123',
+            ],
+            'changed receiving party' => [
+                'services.mpesa.party_b',
+                '600123',
+            ],
+            'changed transaction type' => [
+                'services.mpesa.transaction_type',
+                'CustomerBuyGoodsOnline',
+            ],
+        ];
+    }
+
+    #[DataProvider('changedMerchantConfigurations')]
+    public function test_rejects_changed_merchant_configuration(
+        string $key,
+        string $value
+    ): void {
         [, , , $callback] = $this->createFixture();
 
-        config([
-            'services.mpesa.shortcode' => '600123',
-        ]);
+        config([$key => $value]);
 
         $provider = $this->mock(MpesaProvider::class);
 
@@ -338,13 +399,173 @@ class MpesaCallbackVerificationServiceTest extends TestCase
         app(MpesaCallbackVerificationService::class)
             ->verify($callback);
 
+        $this->assertNull($callback->fresh()->payment_id);
+
         $this->assertNull(
-            $callback->fresh()->payment_id
+            $callback->fresh()->payment_attempt_id
         );
 
         $this->assertArrayNotHasKey(
             'stk_query_observation',
             $callback->fresh()->payload
+        );
+
+        $this->assertArrayNotHasKey(
+            'financial_assessment',
+            $callback->fresh()->payload
+        );
+    }
+
+    public function test_supports_matching_buy_goods_merchant_context(): void
+    {
+        [$order, $payment, $attempt, $callback] =
+            $this->createFixture();
+
+        // Synthetic configuration representing a Till
+        // whose receiving party differs from the API shortcode.
+        config([
+            'services.mpesa.shortcode' => '600123',
+            'services.mpesa.party_b' => '700456',
+            'services.mpesa.transaction_type' => 'CustomerBuyGoodsOnline',
+        ]);
+
+        $request = $attempt->request_payload;
+
+        $request['BusinessShortCode'] = '600123';
+        $request['PartyB'] = '700456';
+        $request['TransactionType'] = 'CustomerBuyGoodsOnline';
+
+        $attempt->update(['request_payload' => $request]);
+
+        $provider = $this->mock(MpesaProvider::class);
+
+        $provider->shouldReceive('verifyPayment')
+            ->once()
+            ->with(self::CHECKOUT_REFERENCE)
+            ->andReturn($this->verificationResult());
+
+        app(MpesaCallbackVerificationService::class)
+            ->verify($callback);
+
+        $this->assertSame(
+            $payment->id,
+            $callback->fresh()->payment_id
+        );
+
+        $this->assertSame(
+            $attempt->id,
+            $callback->fresh()->payment_attempt_id
+        );
+
+        $this->assertSame(
+            'awaiting_financial_evidence',
+            $callback->fresh()->payload['financial_assessment']['status']
+        );
+
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
+        );
+    }
+
+    public static function financialEvidenceScenarios(): array
+    {
+        return [
+            'incorrect amount' => [
+                'amount_minor',
+                399999,
+                'amount_mismatch',
+            ],
+            'missing amount' => [
+                'amount_minor',
+                null,
+                'missing_callback_amount',
+            ],
+            'missing receipt' => [
+                'receipt_number',
+                null,
+                'missing_receipt_number',
+            ],
+            'invalid receipt' => [
+                'receipt_number',
+                'INVALID RECEIPT!',
+                'invalid_receipt_number',
+            ],
+            'incorrect phone suffix' => [
+                'phone_last_four',
+                '9999',
+                'phone_mismatch',
+            ],
+            'missing phone' => [
+                'phone_last_four',
+                null,
+                'missing_callback_phone',
+            ],
+            'invalid calendar date' => [
+                'transaction_date',
+                '20260230103000',
+                'invalid_transaction_date',
+            ],
+            'missing transaction date' => [
+                'transaction_date',
+                null,
+                'missing_transaction_date',
+            ],
+            'noncanonical result code' => [
+                'result_code',
+                '00',
+                'invalid_callback_result_code',
+            ],
+        ];
+    }
+
+    #[DataProvider('financialEvidenceScenarios')]
+    public function test_financial_inconsistencies_require_review(
+        string $field,
+        mixed $value,
+        string $expectedIssue
+    ): void {
+        [$order, $payment, $attempt, $callback] =
+            $this->createFixture();
+
+        $payload = $callback->payload;
+
+        $payload[$field] = $value;
+
+        $callback->update(['payload' => $payload]);
+
+        $provider = $this->mock(MpesaProvider::class);
+
+        $provider->shouldReceive('verifyPayment')
+            ->once()
+            ->with(self::CHECKOUT_REFERENCE)
+            ->andReturn($this->verificationResult());
+
+        app(MpesaCallbackVerificationService::class)
+            ->verify($callback);
+
+        $assessment =
+            $callback->fresh()->payload['financial_assessment'];
+
+        $this->assertSame(
+            'requires_review',
+            $assessment['status']
+        );
+
+        $this->assertContains(
+            $expectedIssue,
+            $assessment['issues']
+        );
+
+        $this->assertFalse($assessment['capture_authorized']);
+
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
         );
     }
 
@@ -353,6 +574,8 @@ class MpesaCallbackVerificationServiceTest extends TestCase
         [$order, $payment, $attempt, $callback] =
             $this->createFixture();
 
+        // The callback reports success, but the independent
+        // query reports an inconclusive cancellation outcome.
         $provider = $this->mock(MpesaProvider::class);
 
         $provider->shouldReceive('verifyPayment')
@@ -368,44 +591,181 @@ class MpesaCallbackVerificationServiceTest extends TestCase
         app(MpesaCallbackVerificationService::class)
             ->verify($callback);
 
+        $payload = $callback->fresh()->payload;
+
         $this->assertSame(
             'unknown',
-            $callback->fresh()->payload['stk_query_observation']['status']
+            $payload['stk_query_observation']['status']
         );
 
         $this->assertSame(
             '1032',
-            $callback->fresh()->payload['stk_query_observation']['result_code']
+            $payload['stk_query_observation']['result_code']
+        );
+
+        $assessment = $payload['financial_assessment'];
+
+        $this->assertSame(
+            'requires_review',
+            $assessment['status']
+        );
+
+        $this->assertContains(
+            'conflicting_result_codes',
+            $assessment['issues']
+        );
+
+        $this->assertTrue(
+            $assessment['callback_reports_success']
         );
 
         $this->assertFalse(
-            $callback->fresh()->processed
+            $assessment['query_reports_success']
+        );
+
+        $this->assertFalse($assessment['capture_authorized']);
+
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
+        );
+    }
+
+    public function test_matching_timeout_outcomes_remain_unresolved(): void
+    {
+        [$order, $payment, $attempt, $callback] =
+            $this->createFixture();
+
+        // Reproduce the actual sandbox outcome received
+        // during the Maua.ke integration test.
+        $payload = $callback->payload;
+
+        $payload['result_code'] = '1037';
+        $payload['amount_minor'] = null;
+        $payload['receipt_number'] = null;
+        $payload['transaction_date'] = null;
+        $payload['phone_last_four'] = null;
+
+        $callback->update(['payload' => $payload]);
+
+        $provider = $this->mock(MpesaProvider::class);
+
+        $provider->shouldReceive('verifyPayment')
+            ->once()
+            ->with(self::CHECKOUT_REFERENCE)
+            ->andReturn(
+                $this->verificationResult(
+                    PaymentVerificationStatus::Unknown,
+                    '1037'
+                )
+            );
+
+        app(MpesaCallbackVerificationService::class)
+            ->verify($callback);
+
+        $callback->refresh();
+
+        $this->assertSame(
+            $payment->id,
+            $callback->payment_id
         );
 
         $this->assertSame(
-            PaymentAttemptStatus::Processing,
-            $attempt->fresh()->status
+            $attempt->id,
+            $callback->payment_attempt_id
         );
 
         $this->assertSame(
-            PaymentStatus::Processing,
-            $payment->fresh()->status
+            '1037',
+            $callback->payload['stk_query_observation']['result_code']
         );
+
+        $assessment = $callback->payload['financial_assessment'];
+
+        $this->assertSame('unresolved', $assessment['status']);
+
+        $this->assertNull($assessment['reported_amount_minor']);
+
+        $this->assertFalse(
+            $assessment['callback_reports_success']
+        );
+
+        $this->assertFalse(
+            $assessment['query_reports_success']
+        );
+
+        $this->assertSame([], $assessment['issues']);
+
+        $this->assertFalse($assessment['capture_authorized']);
+
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
+        );
+    }
+
+    public function test_paid_status_without_consistent_query_evidence_requires_review(): void
+    {
+        [$order, $payment, $attempt, $callback] =
+            $this->createFixture();
+
+        $result = new PaymentVerificationResult(
+            provider: PaymentProvider::Mpesa,
+            providerReference: self::CHECKOUT_REFERENCE,
+            status: PaymentVerificationStatus::Paid,
+            queriedAt: CarbonImmutable::now('UTC'),
+            resultCode: '0',
+            payload: [
+                'CheckoutRequestID' => self::CHECKOUT_REFERENCE,
+                'ResponseCode' => '0',
+                'ResultCode' => '1037',
+            ]
+        );
+
+        $provider = $this->mock(MpesaProvider::class);
+
+        $provider->shouldReceive('verifyPayment')
+            ->once()
+            ->with(self::CHECKOUT_REFERENCE)
+            ->andReturn($result);
+
+        app(MpesaCallbackVerificationService::class)
+            ->verify($callback);
+
+        $assessment =
+            $callback->fresh()->payload['financial_assessment'];
 
         $this->assertSame(
-            'pending',
-            $order->fresh()->payment_status
+            'requires_review',
+            $assessment['status']
         );
 
-        $this->assertDatabaseCount(
-            'payment_transactions',
-            0
+        $this->assertContains(
+            'inconsistent_query_evidence',
+            $assessment['issues']
+        );
+
+        $this->assertFalse(
+            $assessment['query_reports_success']
+        );
+
+        $this->assertFalse($assessment['capture_authorized']);
+
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
         );
     }
 
     public function test_discards_query_result_when_attempt_changes(): void
     {
-        [, $payment, $attempt, $callback] =
+        [$order, $payment, $attempt, $callback] =
             $this->createFixture();
 
         $provider = $this->mock(MpesaProvider::class);
@@ -416,11 +776,10 @@ class MpesaCallbackVerificationServiceTest extends TestCase
             ->andReturnUsing(function () use (
                 $attempt
             ): PaymentVerificationResult {
-                // Simulate a record change while the
-                // external verification request is running.
                 $response = $attempt->response_payload;
 
-                $response['MerchantRequestID'] = 'changed-merchant';
+                $response['MerchantRequestID'] =
+                    'changed-merchant';
 
                 $attempt->update([
                     'response_payload' => $response,
@@ -437,24 +796,68 @@ class MpesaCallbackVerificationServiceTest extends TestCase
             $callback->fresh()->payload
         );
 
-        $this->assertFalse(
-            $callback->fresh()->processed
+        $this->assertArrayNotHasKey(
+            'financial_assessment',
+            $callback->fresh()->payload
         );
 
-        $this->assertSame(
-            PaymentStatus::Processing,
-            $payment->fresh()->status
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
+        );
+    }
+
+    public function test_discards_query_result_when_callback_association_changes(): void
+    {
+        [$order, $payment, $attempt, $callback] =
+            $this->createFixture();
+
+        $provider = $this->mock(MpesaProvider::class);
+
+        $provider->shouldReceive('verifyPayment')
+            ->once()
+            ->with(self::CHECKOUT_REFERENCE)
+            ->andReturnUsing(function () use (
+                $callback
+            ): PaymentVerificationResult {
+                // Simulate an association change while
+                // the independent query is running.
+                $callback->fresh()->update([
+                    'payment_id' => null,
+                ]);
+
+                return $this->verificationResult();
+            });
+
+        app(MpesaCallbackVerificationService::class)
+            ->verify($callback);
+
+        $this->assertNull($callback->fresh()->payment_id);
+
+        $this->assertArrayNotHasKey(
+            'stk_query_observation',
+            $callback->fresh()->payload
         );
 
-        $this->assertDatabaseCount(
-            'payment_transactions',
-            0
+        $this->assertArrayNotHasKey(
+            'financial_assessment',
+            $callback->fresh()->payload
+        );
+
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
         );
     }
 
     public function test_rejects_mismatched_query_response_reference(): void
     {
-        [, , , $callback] = $this->createFixture();
+        [$order, $payment, $attempt, $callback] =
+            $this->createFixture();
 
         $provider = $this->mock(MpesaProvider::class);
 
@@ -475,14 +878,22 @@ class MpesaCallbackVerificationServiceTest extends TestCase
             $callback->fresh()->payload
         );
 
-        $this->assertFalse(
-            $callback->fresh()->processed
+        $this->assertArrayNotHasKey(
+            'financial_assessment',
+            $callback->fresh()->payload
+        );
+
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
         );
     }
 
     public function test_provider_failure_preserves_correlated_callback(): void
     {
-        [, $payment, $attempt, $callback] =
+        [$order, $payment, $attempt, $callback] =
             $this->createFixture();
 
         $provider = $this->mock(MpesaProvider::class);
@@ -525,18 +936,16 @@ class MpesaCallbackVerificationServiceTest extends TestCase
             $callback->fresh()->payload
         );
 
-        $this->assertFalse(
-            $callback->fresh()->processed
+        $this->assertArrayNotHasKey(
+            'financial_assessment',
+            $callback->fresh()->payload
         );
 
-        $this->assertSame(
-            PaymentStatus::Processing,
-            $payment->fresh()->status
-        );
-
-        $this->assertDatabaseCount(
-            'payment_transactions',
-            0
+        $this->assertUncaptured(
+            $order,
+            $payment,
+            $attempt,
+            $callback
         );
     }
 }

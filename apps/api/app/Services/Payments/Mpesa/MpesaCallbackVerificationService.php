@@ -7,10 +7,13 @@ use App\Enums\PaymentMethod;
 use App\Enums\PaymentProvider;
 use App\Enums\PaymentStatus;
 use App\Enums\PaymentTransactionType;
+use App\Enums\PaymentVerificationStatus;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\PaymentAttempt;
 use App\Models\PaymentCallback;
+use App\Services\Payments\DTOs\PaymentVerificationResult;
+use DateTimeImmutable;
 use Illuminate\Support\Facades\DB;
 use LogicException;
 
@@ -20,6 +23,9 @@ class MpesaCallbackVerificationService
         private readonly MpesaProvider $provider
     ) {}
 
+    /**
+     * Correlate and independently verify a saved callback.
+     */
     public function verify(PaymentCallback $callback): void
     {
         // Never hold database locks while querying Daraja.
@@ -87,6 +93,8 @@ class MpesaCallbackVerificationService
                 return;
             }
 
+            // Prevent stale evidence from being saved against
+            // records that changed during the provider request.
             if ($this->snapshot($context) !== $snapshot) {
                 return;
             }
@@ -107,7 +115,6 @@ class MpesaCallbackVerificationService
             }
 
             // Retain a minimal observation of the provider query.
-            // This is not authorization to capture a payment.
             $payload = $lockedCallback->payload;
 
             $payload['stk_query_observation'] = [
@@ -118,6 +125,15 @@ class MpesaCallbackVerificationService
                 'queried_at' => $result->queriedAt->toIso8601String(),
             ];
 
+            // Assess the available financial evidence.
+            $payload['financial_assessment'] =
+                $this->assessFinancialEvidence(
+                    $lockedCallback,
+                    $attempt,
+                    $result
+                );
+
+            // Persist both the query observation and assessment.
             $lockedCallback->update([
                 'payload' => $payload,
             ]);
@@ -127,6 +143,7 @@ class MpesaCallbackVerificationService
             // - Change the payment attempt status.
             // - Mark the payment or order as paid.
             // - Create a captured transaction.
+            // - Authorize another payment attempt.
         });
     }
 
@@ -142,6 +159,7 @@ class MpesaCallbackVerificationService
             ->lockForUpdate()
             ->findOrFail($callbackId);
 
+        // Only supported unresolved notifications may proceed.
         if (
             $callback->processed
             || $callback->provider !== PaymentProvider::Mpesa
@@ -155,6 +173,7 @@ class MpesaCallbackVerificationService
         $merchantReference =
             $callback->payload['merchant_request_id'] ?? null;
 
+        // Validate both provider identifiers.
         if (
             ! $this->validReference($checkoutReference)
             || ! $this->validReference($merchantReference)
@@ -256,19 +275,50 @@ class MpesaCallbackVerificationService
 
         $shortcode = config('services.mpesa.shortcode');
 
+        $partyB = config('services.mpesa.party_b');
+
+        $transactionType = config(
+            'services.mpesa.transaction_type'
+        );
+
+        // Normalize configured shortcode values.
         if (is_int($shortcode)) {
             $shortcode = (string) $shortcode;
         }
 
+        if (is_int($partyB)) {
+            $partyB = (string) $partyB;
+        }
+
+        // Require the original environment and merchant configuration.
         if (
             config('services.mpesa.environment') !== 'sandbox'
-            || ! is_string($shortcode)
-            || preg_match('/\A[0-9]{1,12}\z/', $shortcode) !== 1
-            || trim($shortcode, '0') === ''
+            || ! $this->validShortcode($shortcode)
+            || ! $this->validShortcode($partyB)
+            || ! in_array(
+                $transactionType,
+                [
+                    'CustomerPayBillOnline',
+                    'CustomerBuyGoodsOnline',
+                ],
+                true
+            )
             || ! is_array($request)
             || ($request['environment'] ?? null) !== 'sandbox'
             || ($request['BusinessShortCode'] ?? null)
             !== $shortcode
+            || ($request['PartyB'] ?? null) !== $partyB
+            || ($request['TransactionType'] ?? null)
+            !== $transactionType
+        ) {
+            return null;
+        }
+
+        // PayBill submissions must retain their original
+        // shortcode and receiving party relationship.
+        if (
+            $transactionType === 'CustomerPayBillOnline'
+            && $shortcode !== $partyB
         ) {
             return null;
         }
@@ -321,6 +371,8 @@ class MpesaCallbackVerificationService
 
         return [
             'callback_id' => $callback->id,
+            'callback_payment_id' => $callback->payment_id,
+            'callback_attempt_id' => $callback->payment_attempt_id,
             'order_id' => $order->id,
             'payment_id' => $payment->id,
             'attempt_id' => $attempt->id,
@@ -333,9 +385,192 @@ class MpesaCallbackVerificationService
         ];
     }
 
+    /**
+     * Validate provider-generated request identifiers.
+     */
     private function validReference(mixed $value): bool
     {
         return is_string($value)
-            && preg_match('/\A[A-Za-z0-9_-]{1,150}\z/', $value) === 1;
+            && preg_match(
+                '/\A[A-Za-z0-9_-]{1,150}\z/',
+                $value
+            ) === 1;
+    }
+
+    /**
+     * Validate a configured merchant shortcode.
+     */
+    private function validShortcode(mixed $value): bool
+    {
+        return is_string($value)
+            && preg_match('/\A[0-9]{1,12}\z/', $value) === 1
+            && trim($value, '0') !== '';
+    }
+
+    /**
+     * Assess financial consistency without authorizing capture.
+     */
+    private function assessFinancialEvidence(
+        PaymentCallback $callback,
+        PaymentAttempt $attempt,
+        PaymentVerificationResult $result
+    ): array {
+        $payload = $callback->payload;
+
+        $request = $attempt->request_payload;
+
+        $issues = [];
+
+        $callbackCode = $payload['result_code'] ?? null;
+
+        $callbackSucceeded = $callbackCode === '0';
+
+        // Require a canonical callback result code.
+        if (
+            ! is_string($callbackCode)
+            || preg_match(
+                '/\A(?:0|[1-9][0-9]{0,9})\z/',
+                $callbackCode
+            ) !== 1
+        ) {
+            $issues[] = 'invalid_callback_result_code';
+        }
+
+        // Detect conflicting callback and query outcomes.
+        if (
+            $result->resultCode !== null
+            && $callbackCode !== $result->resultCode
+        ) {
+            $issues[] = 'conflicting_result_codes';
+        }
+
+        // A Paid enum alone must not establish query success.
+        $querySucceeded =
+            $result->status === PaymentVerificationStatus::Paid
+            && $result->resultCode === '0'
+            && ($result->payload['CheckoutRequestID'] ?? null)
+            === $attempt->provider_reference
+            && ($result->payload['ResponseCode'] ?? null) === '0'
+            && ($result->payload['ResultCode'] ?? null) === '0';
+
+        if (
+            $result->status === PaymentVerificationStatus::Paid
+            && ! $querySucceeded
+        ) {
+            $issues[] = 'inconsistent_query_evidence';
+        }
+
+        // Compare the reported amount with the original amount.
+        $reportedAmount = $payload['amount_minor'] ?? null;
+
+        if ($reportedAmount === null) {
+            // Unsuccessful callbacks may omit financial metadata.
+            if ($callbackSucceeded) {
+                $issues[] = 'missing_callback_amount';
+            }
+        } elseif (
+            ! is_int($reportedAmount)
+            || $reportedAmount !== $attempt->amount_minor
+        ) {
+            $issues[] = 'amount_mismatch';
+        }
+
+        // Validate receipt structure, not receipt authenticity.
+        $receipt = $payload['receipt_number'] ?? null;
+
+        if ($receipt === null) {
+            if ($callbackSucceeded) {
+                $issues[] = 'missing_receipt_number';
+            }
+        } elseif (
+            ! is_string($receipt)
+            || preg_match(
+                '/\A[A-Za-z0-9]{1,64}\z/',
+                $receipt
+            ) !== 1
+        ) {
+            $issues[] = 'invalid_receipt_number';
+        }
+
+        // Compare the reported phone suffix against
+        // the original submission evidence.
+        $expectedPhone = $request['phone_last_four'] ?? null;
+
+        $reportedPhone = $payload['phone_last_four'] ?? null;
+
+        if (
+            ! is_string($expectedPhone)
+            || preg_match(
+                '/\A[0-9]{4}\z/',
+                $expectedPhone
+            ) !== 1
+        ) {
+            $issues[] = 'invalid_original_phone_evidence';
+        }
+
+        if ($reportedPhone === null) {
+            if ($callbackSucceeded) {
+                $issues[] = 'missing_callback_phone';
+            }
+        } elseif ($reportedPhone !== $expectedPhone) {
+            $issues[] = 'phone_mismatch';
+        }
+
+        // Validate the reported timestamp format and calendar date.
+        $transactionDate = $payload['transaction_date'] ?? null;
+
+        if ($transactionDate === null) {
+            if ($callbackSucceeded) {
+                $issues[] = 'missing_transaction_date';
+            }
+        } elseif (! $this->validTransactionDate($transactionDate)) {
+            $issues[] = 'invalid_transaction_date';
+        }
+
+        // Classify the available evidence conservatively.
+        $status = match (true) {
+            $issues !== [] => 'requires_review',
+
+            $callbackSucceeded && $querySucceeded => 'awaiting_financial_evidence',
+
+            default => 'unresolved',
+        };
+
+        // Neither a matching callback nor an STK Query result
+        // independently establishes all financial details.
+        return [
+            'status' => $status,
+            'expected_amount_minor' => $attempt->amount_minor,
+            'reported_amount_minor' => $reportedAmount,
+            'currency' => 'KES',
+            'callback_reports_success' => $callbackSucceeded,
+            'query_reports_success' => $querySucceeded,
+            'issues' => $issues,
+            'capture_authorized' => false,
+            'assessed_at' => now('UTC')->toIso8601String(),
+        ];
+    }
+
+    /**
+     * Validate a reported transaction timestamp.
+     *
+     * The timestamp remains an unverified callback claim.
+     */
+    private function validTransactionDate(mixed $value): bool
+    {
+        if (
+            ! is_string($value)
+            || preg_match('/\A[0-9]{14}\z/', $value) !== 1
+        ) {
+            return false;
+        }
+
+        $date = DateTimeImmutable::createFromFormat(
+            '!YmdHis',
+            $value
+        );
+
+        return $date !== false
+            && $date->format('YmdHis') === $value;
     }
 }
