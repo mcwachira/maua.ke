@@ -6,6 +6,7 @@ use App\Enums\PaymentTransactionType;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class PaymentTransaction extends Model
 {
@@ -21,8 +22,6 @@ class PaymentTransaction extends Model
         'metadata',
     ];
 
-
-
     /**
      * Cast database values into the correct PHP types.
      *
@@ -32,7 +31,6 @@ class PaymentTransaction extends Model
      * - amount_minor remains an integer
      * - metadata becomes a PHP array
      */
-
     protected function casts(): array
     {
         return [
@@ -44,12 +42,8 @@ class PaymentTransaction extends Model
         ];
     }
 
-
     /**
      * The transaction belongs to the overall payment.
-     *
-     * Payment
-     *   └── has many PaymentTransactions
      */
     public function payment(): BelongsTo
     {
@@ -59,12 +53,22 @@ class PaymentTransaction extends Model
     /**
      * The transaction optionally belongs to a specific
      * payment attempt.
-     *
-     * This lets us trace exactly which retry produced
-     * the transaction.
      */
     public function paymentAttempt(): BelongsTo
     {
         return $this->belongsTo(PaymentAttempt::class);
+    }
+
+    /**
+     * Independently established financial evidence.
+     *
+     * Historical transactions and non-capture events
+     * may not have an associated evidence record.
+     */
+    public function captureEvidence(): HasOne
+    {
+        return $this->hasOne(
+            PaymentCaptureEvidence::class
+        );
     }
 }
