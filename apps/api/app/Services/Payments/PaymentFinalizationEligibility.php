@@ -15,14 +15,10 @@ use Carbon\CarbonImmutable;
 use DomainException;
 
 /**
- * Validate the financial lifecycle and original submission
- * records before attempting automatic finalization.
+ * Read-only financial lifecycle validation for new and
+ * previously completed financial finalizations.
  *
- * This service performs read-only checks. It does not
- * acquire locks, authenticate evidence or capture payments.
- *
- * The finalizer must repeat these checks against freshly
- * loaded and locked records before committing a capture.
+ * The caller must acquire the appropriate financial locks.
  */
 final class PaymentFinalizationEligibility
 {
@@ -32,8 +28,37 @@ final class PaymentFinalizationEligibility
         PaymentAttempt $attempt,
         CarbonImmutable $asOf
     ): void {
-        // Verify that all records belong to the same
-        // persisted financial lifecycle.
+        $this->assertLifecycle(
+            $order,
+            $payment,
+            $attempt,
+            $asOf,
+            false
+        );
+    }
+
+    public function assertFinalized(
+        Order $order,
+        Payment $payment,
+        PaymentAttempt $attempt,
+        CarbonImmutable $asOf
+    ): void {
+        $this->assertLifecycle(
+            $order,
+            $payment,
+            $attempt,
+            $asOf,
+            true
+        );
+    }
+
+    private function assertLifecycle(
+        Order $order,
+        Payment $payment,
+        PaymentAttempt $attempt,
+        CarbonImmutable $asOf,
+        bool $finalized
+    ): void {
         if (
             ! $order->exists
             || ! $payment->exists
@@ -46,47 +71,81 @@ final class PaymentFinalizationEligibility
             );
         }
 
-        // Only unresolved orders can enter the automatic
-        // financial finalization path.
+        if ($finalized) {
+            // Fulfillment may legitimately progress after
+            // successful financial finalization.
+            if (
+                $order->payment_status !== 'paid'
+                || $payment->status !== PaymentStatus::Paid
+                || $payment->paid_at === null
+                || $payment->paid_at->greaterThan($asOf)
+                || $attempt->status !== PaymentAttemptStatus::Succeeded
+                || $attempt->completed_at === null
+                || $attempt->completed_at->greaterThan($asOf)
+            ) {
+                throw new DomainException(
+                    'Completed financial lifecycle is inconsistent.'
+                );
+            }
+        } else {
+            if (
+                $order->status !== 'pending'
+                || $order->payment_status !== 'pending'
+            ) {
+                throw new DomainException(
+                    'Order is not eligible for automatic finalization.'
+                );
+            }
+
+            if (
+                $payment->status !== PaymentStatus::Processing
+                || $payment->paid_at !== null
+                || (
+                    $payment->expires_at !== null
+                    && $payment->expires_at->lessThanOrEqualTo($asOf)
+                )
+            ) {
+                throw new DomainException(
+                    'Payment is not eligible for automatic finalization.'
+                );
+            }
+
+            if (
+                $attempt->status !== PaymentAttemptStatus::Processing
+                || $attempt->completed_at !== null
+            ) {
+                throw new DomainException(
+                    'Payment attempt is not eligible for automatic finalization.'
+                );
+            }
+        }
+
+        // Both paths currently support first attempts only.
         if (
-            $order->status !== 'pending'
-            || $order->payment_status !== 'pending'
+            $attempt->attempt_number !== 1
+            || $attempt->started_at === null
+            || $attempt->started_at->greaterThan($asOf)
         ) {
             throw new DomainException(
-                'Order is not eligible for automatic finalization.'
+                'Payment attempt lifecycle is inconsistent.'
             );
         }
 
         if (
-            $payment->status !== PaymentStatus::Processing
-            || $payment->paid_at !== null
-            || (
-                $payment->expires_at !== null
-                && $payment->expires_at->lessThanOrEqualTo($asOf)
+            $finalized
+            && (
+                $attempt->completed_at->lessThan($attempt->started_at)
+                || $payment->paid_at->lessThan($attempt->started_at)
+                || $payment->paid_at->greaterThan($attempt->completed_at)
             )
         ) {
             throw new DomainException(
-                'Payment is not eligible for automatic finalization.'
+                'Completed financial timestamps are inconsistent.'
             );
         }
 
-        // Restrict automatic finalization to the current
-        // first-attempt payment architecture.
-        if (
-            $attempt->attempt_number !== 1
-            || $attempt->status !== PaymentAttemptStatus::Processing
-            || $attempt->started_at === null
-            || $attempt->started_at->greaterThan($asOf)
-            || $attempt->completed_at !== null
-        ) {
-            throw new DomainException(
-                'Payment attempt is not eligible for automatic finalization.'
-            );
-        }
-
-        // Conflicting historical evidence requires review.
-        // Never silently overwrite existing failure or
-        // definitive non-payment records.
+        // Never silently overwrite or ignore conflicting
+        // failure and definitive non-payment evidence.
         if (
             $attempt->failure_code !== null
             || $attempt->failure_message !== null
@@ -99,7 +158,6 @@ final class PaymentFinalizationEligibility
             );
         }
 
-        // All internal financial expectations must agree.
         if (
             $order->total_minor <= 0
             || $payment->amount_minor !== $order->total_minor
@@ -115,8 +173,6 @@ final class PaymentFinalizationEligibility
 
         $this->assertAcceptedSubmission($attempt);
 
-        // Other attempts are not yet supported by the
-        // automatic finalization policy.
         if (
             $payment->attempts()
                 ->where('id', '<>', $attempt->id)
@@ -129,16 +185,11 @@ final class PaymentFinalizationEligibility
 
         $this->assertTransactionHistory(
             $payment,
-            $attempt
+            $attempt,
+            $finalized
         );
     }
 
-    /**
-     * Require the original reserved request and provider
-     * acceptance records to remain consistent.
-     *
-     * Provider acceptance is not proof of payment.
-     */
     private function assertAcceptedSubmission(
         PaymentAttempt $attempt
     ): void {
@@ -175,16 +226,11 @@ final class PaymentFinalizationEligibility
         }
     }
 
-    /**
-     * Require the two events established by the current
-     * first-attempt initiation service.
-     */
     private function assertTransactionHistory(
         Payment $payment,
-        PaymentAttempt $attempt
+        PaymentAttempt $attempt,
+        bool $finalized
     ): void {
-        // A transaction must never associate this attempt
-        // with a different payment.
         if (
             $attempt->transactions()
                 ->where('payment_id', '<>', $payment->id)
@@ -195,13 +241,13 @@ final class PaymentFinalizationEligibility
             );
         }
 
-        // Retrieve at most three rows because anything
-        // beyond the two expected events requires review.
+        $expectedCount = $finalized ? 3 : 2;
+
         $history = $payment->transactions()
-            ->limit(3)
+            ->limit($expectedCount + 1)
             ->get();
 
-        if ($history->count() !== 2) {
+        if ($history->count() !== $expectedCount) {
             throw new DomainException(
                 'Unexpected payment transaction history.'
             );
@@ -215,6 +261,10 @@ final class PaymentFinalizationEligibility
             fn (PaymentTransaction $transaction): bool => $transaction->type === PaymentTransactionType::Processing
         );
 
+        $captured = $history->first(
+            fn (PaymentTransaction $transaction): bool => $transaction->type === PaymentTransactionType::Captured
+        );
+
         if (
             $initiated === null
             || $processing === null
@@ -223,6 +273,24 @@ final class PaymentFinalizationEligibility
         ) {
             throw new DomainException(
                 'Inconsistent payment submission transaction history.'
+            );
+        }
+
+        if ($finalized) {
+            if (
+                $captured === null
+                || $captured->provider_reference !== $attempt->provider_reference
+                || ! is_array($captured->metadata)
+                || ($captured->metadata['stage'] ?? null)
+                    !== 'financial_evidence_verified'
+            ) {
+                throw new DomainException(
+                    'Recorded capture transaction is inconsistent.'
+                );
+            }
+        } elseif ($captured !== null) {
+            throw new DomainException(
+                'Payment already contains a captured transaction.'
             );
         }
 

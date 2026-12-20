@@ -51,8 +51,8 @@ final class PaymentFinalizationService
         try {
             // Establish a consistent financial context.
             // The locks are released before provider verification.
-            [$attempt, $snapshot] = DB::transaction(
-                function () use ($attemptId): array {
+            $prepared = DB::transaction(
+                function () use ($attemptId): array|PaymentFinalizationOutcome {
                     [$order, $payment, $attempt] =
                         $this->loadLockedContext($attemptId);
 
@@ -61,11 +61,26 @@ final class PaymentFinalizationService
                         $attempt
                     );
 
+                    $asOf = CarbonImmutable::now('UTC');
+
+                    if (
+                        $this->completedCaptureInspector()
+                            ->hasConsistentCapture(
+                                $order,
+                                $payment,
+                                $attempt,
+                                $context,
+                                $asOf
+                            )
+                    ) {
+                        return PaymentFinalizationOutcome::AlreadyFinalized;
+                    }
+
                     $this->eligibility->assertEligible(
                         $order,
                         $payment,
                         $attempt,
-                        CarbonImmutable::now('UTC')
+                        $asOf
                     );
 
                     return [
@@ -82,6 +97,12 @@ final class PaymentFinalizationService
         } catch (DomainException|ModelNotFoundException) {
             return PaymentFinalizationOutcome::ReviewRequired;
         }
+
+        if ($prepared instanceof PaymentFinalizationOutcome) {
+            return $prepared;
+        }
+
+        [$attempt, $snapshot] = $prepared;
 
         // Resolve the provider using persisted financial data.
         $provider = $this->providers->resolve(
@@ -135,6 +156,30 @@ final class PaymentFinalizationService
                     );
 
                     $asOf = CarbonImmutable::now('UTC');
+
+                    if (
+                        $this->completedCaptureInspector()
+                            ->hasConsistentCapture(
+                                $order,
+                                $payment,
+                                $attempt,
+                                $context,
+                                $asOf,
+                                $evidence
+                            )
+                    ) {
+                        $this->assertConcurrentCaptureContext(
+                            $snapshot,
+                            $this->snapshot(
+                                $order,
+                                $payment,
+                                $attempt,
+                                $context
+                            )
+                        );
+
+                        return PaymentFinalizationOutcome::AlreadyFinalized;
+                    }
 
                     $this->eligibility->assertEligible(
                         $order,
@@ -206,6 +251,65 @@ final class PaymentFinalizationService
             );
         } catch (DomainException|ModelNotFoundException) {
             return PaymentFinalizationOutcome::ReviewRequired;
+        }
+    }
+
+    private function completedCaptureInspector(): PaymentCompletedCaptureInspector
+    {
+        return new PaymentCompletedCaptureInspector(
+            $this->eligibility,
+            $this->validator
+        );
+    }
+
+    /**
+     * Permit only the expected financial changes when another
+     * worker finalizes the same payment during verification.
+     */
+    private function assertConcurrentCaptureContext(
+        array $before,
+        array $after
+    ): void {
+        $expectedChanges = [
+            'order' => [
+                'payment_status',
+                'updated_at',
+            ],
+            'payment' => [
+                'status',
+                'paid_at',
+                'updated_at',
+            ],
+            'attempt' => [
+                'status',
+                'completed_at',
+                'updated_at',
+            ],
+        ];
+
+        foreach ($expectedChanges as $record => $attributes) {
+            foreach ($attributes as $attribute) {
+                unset(
+                    $before[$record][$attribute],
+                    $after[$record][$attribute]
+                );
+            }
+        }
+
+        // The newly recorded capture is an expected addition.
+        // All preceding transaction records must remain unchanged.
+        $after['transactions'] = array_values(
+            array_filter(
+                $after['transactions'],
+                fn (array $transaction): bool => $transaction['type']
+                        !== PaymentTransactionType::Captured->value
+            )
+        );
+
+        if ($before !== $after) {
+            throw new DomainException(
+                'Financial context changed during concurrent finalization.'
+            );
         }
     }
 
@@ -317,28 +421,57 @@ final class PaymentFinalizationService
         //
         // Explicit timestamp formatting retains the
         // precision supported by the capture evidence table.
-        $inserted = DB::table('payment_capture_evidence')
-            ->insert([
-                'payment_transaction_id' => $capture->id,
-                'provider' => $evidence->provider->value,
-                'environment' => $evidence->environment,
-                'provider_reference' => $evidence->providerReference,
-                'provider_transaction_reference' => $evidence->providerTransactionReference,
-                'merchant_account' => $evidence->merchantAccount,
-                'amount_minor' => $evidence->amountMinor,
-                'currency' => $evidence->currency,
-                'source' => $evidence->source->value,
-                'paid_at' => $this->evidenceTimestamp(
-                    $evidence->paidAt
-                ),
-                'verified_at' => $this->evidenceTimestamp(
-                    $evidence->verifiedAt
-                ),
-                'created_at' => $this->evidenceTimestamp($asOf),
-                'updated_at' => $this->evidenceTimestamp($asOf),
-            ]);
+        $inserted = DB::affectingStatement(
+            <<<'SQL'
+            INSERT INTO payment_capture_evidence (
+                payment_transaction_id,
+                provider,
+                environment,
+                provider_reference,
+                provider_transaction_reference,
+                merchant_account,
+                amount_minor,
+                currency,
+                source,
+                paid_at,
+                verified_at,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (
+                provider,
+                environment,
+                provider_transaction_reference
+            ) DO NOTHING
+            SQL,
+            [
+                $capture->id,
+                $evidence->provider->value,
+                $evidence->environment,
+                $evidence->providerReference,
+                $evidence->providerTransactionReference,
+                $evidence->merchantAccount,
+                $evidence->amountMinor,
+                $evidence->currency,
+                $evidence->source->value,
+                $this->evidenceTimestamp($evidence->paidAt),
+                $this->evidenceTimestamp($evidence->verifiedAt),
+                $this->evidenceTimestamp($asOf),
+                $this->evidenceTimestamp($asOf),
+            ]
+        );
 
-        if (! $inserted) {
+        if ($inserted === 0) {
+            // A concurrent capture may have claimed the same
+            // financial identity after our initial existence check.
+            // Throwing rolls back this transaction's new capture.
+            throw new DomainException(
+                'Financial transaction reference is already recorded.'
+            );
+        }
+
+        if ($inserted !== 1) {
             throw new RuntimeException(
                 'Unable to persist financial capture evidence.'
             );

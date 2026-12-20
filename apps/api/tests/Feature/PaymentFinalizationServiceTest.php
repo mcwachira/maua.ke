@@ -15,6 +15,7 @@ use App\Enums\PaymentVerificationStatus;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\PaymentAttempt;
+use App\Models\PaymentTransaction;
 use App\Services\Payments\Contracts\PaymentFinancialEvidenceProviderInterface;
 use App\Services\Payments\DTOs\PaymentFinancialEvidence;
 use App\Services\Payments\PaymentFinalizationEligibility;
@@ -24,6 +25,7 @@ use App\Services\Payments\PaymentFinancialEvidenceProviderRegistry;
 use App\Services\Payments\PaymentFinancialEvidenceValidator;
 use Carbon\CarbonImmutable;
 use Closure;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -725,10 +727,10 @@ class PaymentFinalizationServiceTest extends TestCase
             $service->finalize($attempt->id)
         );
 
-        // Full idempotent outcome classification is
-        // implemented in the subsequent phase.
+        // Repeated finalization must recognize the existing
+        // independently verified capture without querying again.
         $this->assertSame(
-            PaymentFinalizationOutcome::ReviewRequired,
+            PaymentFinalizationOutcome::AlreadyFinalized,
             $service->finalize($attempt->id)
         );
 
@@ -745,6 +747,493 @@ class PaymentFinalizationServiceTest extends TestCase
         $this->assertDatabaseCount(
             'payment_capture_evidence',
             1
+        );
+    }
+
+    public function test_historical_capture_remains_finalized_after_expiry(): void
+    {
+        [$order, $payment, $attempt] =
+            $this->createFixture();
+
+        $evidence = $this->createEvidence($attempt);
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::Finalized,
+            $this->serviceReturning($evidence)
+                ->finalize($attempt->id)
+        );
+
+        $before = (array) DB::table('payment_capture_evidence')
+            ->first();
+
+        $this->travelTo(now()->addMinutes(20));
+
+        try {
+            $this->assertTrue(
+                CarbonImmutable::now('UTC')
+                    ->greaterThan($payment->expires_at)
+            );
+
+            // No provider registration is required to
+            // recognize an existing verified capture.
+            $this->assertSame(
+                PaymentFinalizationOutcome::AlreadyFinalized,
+                app(PaymentFinalizationService::class)
+                    ->finalize($attempt->id)
+            );
+
+            $this->assertSame(
+                $before,
+                (array) DB::table('payment_capture_evidence')
+                    ->first()
+            );
+
+            $this->assertSame(
+                PaymentStatus::Paid,
+                $payment->fresh()->status
+            );
+
+            $this->assertSame(
+                'paid',
+                $order->fresh()->payment_status
+            );
+
+            $this->assertDatabaseCount(
+                'payment_capture_evidence',
+                1
+            );
+
+            $this->assertDatabaseCount(
+                'payment_transactions',
+                3
+            );
+        } finally {
+            $this->travelBack();
+        }
+    }
+
+    public function test_capture_without_financial_evidence_requires_review(): void
+    {
+        [, $payment, $attempt] = $this->createFixture();
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::Finalized,
+            $this->serviceReturning(
+                $this->createEvidence($attempt)
+            )->finalize($attempt->id)
+        );
+
+        // Simulate legacy or inconsistent persisted history.
+        DB::table('payment_capture_evidence')->delete();
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::ReviewRequired,
+            app(PaymentFinalizationService::class)
+                ->finalize($attempt->id)
+        );
+
+        $this->assertSame(
+            PaymentStatus::Paid,
+            $payment->fresh()->status
+        );
+
+        $this->assertDatabaseCount(
+            'payment_capture_evidence',
+            0
+        );
+
+        $this->assertDatabaseCount(
+            'payment_transactions',
+            3
+        );
+    }
+
+    public function test_paid_payment_without_capture_requires_review(): void
+    {
+        [, $payment, $attempt] = $this->createFixture();
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::Finalized,
+            $this->serviceReturning(
+                $this->createEvidence($attempt)
+            )->finalize($attempt->id)
+        );
+
+        DB::table('payment_capture_evidence')->delete();
+
+        $payment->transactions()
+            ->where(
+                'type',
+                PaymentTransactionType::Captured->value
+            )
+            ->delete();
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::ReviewRequired,
+            app(PaymentFinalizationService::class)
+                ->finalize($attempt->id)
+        );
+
+        $this->assertDatabaseCount(
+            'payment_transactions',
+            2
+        );
+
+        $this->assertDatabaseCount(
+            'payment_capture_evidence',
+            0
+        );
+    }
+
+    public static function conflictingStoredEvidence(): array
+    {
+        return [
+            'wrong amount' => [
+                'amount_minor',
+                100,
+            ],
+
+            'wrong merchant' => [
+                'merchant_account',
+                '600123',
+            ],
+
+            'wrong checkout reference' => [
+                'provider_reference',
+                'another-checkout',
+            ],
+
+            'unapproved source' => [
+                'source',
+                PaymentFinancialEvidenceSource::AuthenticatedMerchantStatement->value,
+            ],
+        ];
+    }
+
+    #[DataProvider('conflictingStoredEvidence')]
+    public function test_conflicting_stored_evidence_requires_review(
+        string $attribute,
+        mixed $value
+    ): void {
+        [, $payment, $attempt] = $this->createFixture();
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::Finalized,
+            $this->serviceReturning(
+                $this->createEvidence($attempt)
+            )->finalize($attempt->id)
+        );
+
+        DB::table('payment_capture_evidence')->update([
+            $attribute => $value,
+        ]);
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::ReviewRequired,
+            app(PaymentFinalizationService::class)
+                ->finalize($attempt->id)
+        );
+
+        // Never silently repair historical evidence.
+        $this->assertDatabaseHas(
+            'payment_capture_evidence',
+            [$attribute => $value]
+        );
+
+        $this->assertDatabaseCount(
+            'payment_transactions',
+            3
+        );
+
+        $this->assertSame(
+            PaymentStatus::Paid,
+            $payment->fresh()->status
+        );
+    }
+
+    public function test_interleaved_finalization_recognizes_consistent_capture(): void
+    {
+        [, $payment, $attempt] = $this->createFixture();
+
+        $evidence = $this->createEvidence($attempt);
+
+        $first = $this->serviceReturning($evidence);
+
+        $second = $this->serviceReturning(
+            $evidence,
+            function () use ($first, $attempt): void {
+                $this->assertSame(
+                    PaymentFinalizationOutcome::Finalized,
+                    $first->finalize($attempt->id)
+                );
+            }
+        );
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::AlreadyFinalized,
+            $second->finalize($attempt->id)
+        );
+
+        $this->assertSame(
+            PaymentStatus::Paid,
+            $payment->fresh()->status
+        );
+
+        $this->assertDatabaseCount(
+            'payment_transactions',
+            3
+        );
+
+        $this->assertDatabaseCount(
+            'payment_capture_evidence',
+            1
+        );
+    }
+
+    public function test_interleaved_conflicting_capture_requires_review(): void
+    {
+        [, $payment, $attempt] = $this->createFixture();
+
+        $firstEvidence = $this->createEvidence($attempt);
+
+        $secondEvidence = $this->createEvidence(
+            $attempt,
+            [
+                'providerTransactionReference' => 'OTHER123ABC',
+            ]
+        );
+
+        $first = $this->serviceReturning($firstEvidence);
+
+        $second = $this->serviceReturning(
+            $secondEvidence,
+            function () use ($first, $attempt): void {
+                $this->assertSame(
+                    PaymentFinalizationOutcome::Finalized,
+                    $first->finalize($attempt->id)
+                );
+            }
+        );
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::ReviewRequired,
+            $second->finalize($attempt->id)
+        );
+
+        $this->assertSame(
+            PaymentStatus::Paid,
+            $payment->fresh()->status
+        );
+
+        $this->assertDatabaseHas(
+            'payment_capture_evidence',
+            [
+                'provider_transaction_reference' => 'TEST123ABC',
+            ]
+        );
+
+        $this->assertDatabaseCount(
+            'payment_capture_evidence',
+            1
+        );
+    }
+
+    public function test_interleaved_capture_does_not_hide_context_changes(): void
+    {
+        [, $payment, $attempt] = $this->createFixture();
+
+        $evidence = $this->createEvidence($attempt);
+
+        $first = $this->serviceReturning($evidence);
+
+        $second = $this->serviceReturning(
+            $evidence,
+            function (
+                PaymentAttempt $current
+            ) use ($first, $attempt): void {
+                $response = $current->response_payload;
+
+                $response['MerchantRequestID'] =
+                    'changed-merchant-reference';
+
+                PaymentAttempt::query()
+                    ->findOrFail($attempt->id)
+                    ->update([
+                        'response_payload' => $response,
+                    ]);
+
+                $this->assertSame(
+                    PaymentFinalizationOutcome::Finalized,
+                    $first->finalize($attempt->id)
+                );
+            }
+        );
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::ReviewRequired,
+            $second->finalize($attempt->id)
+        );
+
+        $this->assertSame(
+            PaymentStatus::Paid,
+            $payment->fresh()->status
+        );
+
+        $this->assertDatabaseCount(
+            'payment_capture_evidence',
+            1
+        );
+    }
+
+    public function test_late_financial_identity_conflict_rolls_back_new_capture(): void
+    {
+        [, $firstPayment, $firstAttempt] =
+            $this->createFixture('ws_CO_first');
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::Finalized,
+            $this->serviceReturning(
+                $this->createEvidence($firstAttempt)
+            )->finalize($firstAttempt->id)
+        );
+
+        // Temporarily remove the evidence to simulate a
+        // conflict appearing after the initial lookup.
+        $original = (array) DB::table('payment_capture_evidence')
+            ->first();
+
+        DB::table('payment_capture_evidence')->delete();
+
+        [$order, $payment, $attempt] =
+            $this->createFixture('ws_CO_second');
+
+        $injected = false;
+
+        Event::listen(
+            'eloquent.created: '.PaymentTransaction::class,
+            function (
+                PaymentTransaction $transaction
+            ) use ($attempt, $original, &$injected): void {
+                if (
+                    $transaction->type === PaymentTransactionType::Captured
+                    && $transaction->payment_attempt_id === $attempt->id
+                ) {
+                    DB::table('payment_capture_evidence')
+                        ->insert($original);
+
+                    $injected = true;
+                }
+            }
+        );
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::ReviewRequired,
+            $this->serviceReturning(
+                $this->createEvidence($attempt)
+            )->finalize($attempt->id)
+        );
+
+        $this->assertTrue($injected);
+
+        $this->assertUnresolved(
+            $order,
+            $payment,
+            $attempt
+        );
+
+        $this->assertSame(
+            PaymentStatus::Paid,
+            $firstPayment->fresh()->status
+        );
+
+        // Both the losing capture and the simulated
+        // in-transaction evidence injection roll back.
+        $this->assertDatabaseCount(
+            'payment_capture_evidence',
+            0
+        );
+
+        $this->assertDatabaseCount(
+            'payment_transactions',
+            5
+        );
+    }
+
+    public function test_unrelated_database_conflict_is_not_suppressed(): void
+    {
+        [, , $firstAttempt] =
+            $this->createFixture('ws_CO_first');
+
+        $this->assertSame(
+            PaymentFinalizationOutcome::Finalized,
+            $this->serviceReturning(
+                $this->createEvidence($firstAttempt)
+            )->finalize($firstAttempt->id)
+        );
+
+        $template = (array) DB::table('payment_capture_evidence')
+            ->first();
+
+        unset($template['id']);
+
+        [$order, $payment, $attempt] =
+            $this->createFixture('ws_CO_second');
+
+        $injected = false;
+
+        Event::listen(
+            'eloquent.created: '.PaymentTransaction::class,
+            function (
+                PaymentTransaction $transaction
+            ) use ($attempt, $template, &$injected): void {
+                if (
+                    $transaction->type === PaymentTransactionType::Captured
+                    && $transaction->payment_attempt_id === $attempt->id
+                ) {
+                    DB::table('payment_capture_evidence')
+                        ->insert(array_replace($template, [
+                            'payment_transaction_id' => $transaction->id,
+                            'provider_reference' => $attempt->provider_reference,
+                            'provider_transaction_reference' => 'OTHER123ABC',
+                        ]));
+
+                    $injected = true;
+                }
+            }
+        );
+
+        $evidence = $this->createEvidence(
+            $attempt,
+            [
+                'providerTransactionReference' => 'SECOND123ABC',
+            ]
+        );
+
+        try {
+            $this->serviceReturning($evidence)
+                ->finalize($attempt->id);
+
+            $this->fail(
+                'Expected an unrelated database uniqueness failure.'
+            );
+        } catch (QueryException) {
+            $this->assertTrue($injected);
+        }
+
+        $this->assertUnresolved(
+            $order,
+            $payment,
+            $attempt
+        );
+
+        $this->assertDatabaseCount(
+            'payment_capture_evidence',
+            1
+        );
+
+        $this->assertDatabaseCount(
+            'payment_transactions',
+            5
         );
     }
 }
